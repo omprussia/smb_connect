@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
@@ -24,11 +27,11 @@ class Smb3KeyDerivation {
   static final Uint8List ENCCONTEXT_300 =
       toCBytes("ServerIn "); // there really is a space there
   static final Uint8List ENCLABEL_300 = toCBytes("SMB2AESCCM");
-  static final Uint8List ENCLABEL_311 = toCBytes("SMB2C2SCipherKey");
+  static final Uint8List ENCLABEL_311 = toCBytes("SMBC2SCipherKey");
 
   static final Uint8List DECCONTEXT_300 = toCBytes("ServerOut");
   static final Uint8List DECLABEL_300 = toCBytes("SMB2AESCCM");
-  static final Uint8List DECLABEL_311 = toCBytes("SMB2S2CCipherKey");
+  static final Uint8List DECLABEL_311 = toCBytes("SMBS2CCipherKey");
 
   Smb3KeyDerivation();
 
@@ -44,7 +47,7 @@ class Smb3KeyDerivation {
             : SIGNCONTEXT_300);
   }
 
-  static Uint8List dervieApplicationKey(
+  static Uint8List deriveApplicationKey(
       int dialect, Uint8List sessionKey, Uint8List preauthIntegrity) {
     return derive(
         sessionKey,

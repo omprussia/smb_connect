@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 import 'package:smb_connect/src/utils/base.dart';
 
@@ -44,13 +47,17 @@ class Smb2SessionSetupResponse extends ServerMessageBlock2Response {
   int readBytesWireFormat(Uint8List buffer, int bufferIndex) {
     int start = bufferIndex;
 
-    int structureSize = SMBUtil.readInt2(buffer, bufferIndex);
-    if (structureSize != 9) {
+    if (SMBUtil.readInt2(buffer, bufferIndex) != 9) {
       throw SmbProtocolDecodingException("Structure size != 9");
     }
 
-    _sessionFlags = SMBUtil.readInt2(buffer, bufferIndex + 2);
-    bufferIndex += 4;
+    bufferIndex += 2;
+    _sessionFlags = SMBUtil.readInt2(buffer, bufferIndex);
+    bufferIndex += 2;
+
+    if ((_sessionFlags & Smb2SessionSetupResponse.SMB2_SESSION_FLAG_ENCRYPT_DATA) != 0) {
+      config.isEncrypted = true;
+    }
 
     int securityBufferOffset = SMBUtil.readInt2(buffer, bufferIndex);
     int securityBufferLength = SMBUtil.readInt2(buffer, bufferIndex + 2);
@@ -67,6 +74,12 @@ class Smb2SessionSetupResponse extends ServerMessageBlock2Response {
     bufferIndex += pad;
     bufferIndex += securityBufferLength;
 
+    if ((_sessionFlags & Smb2SessionSetupResponse.SMB2_SESSION_FLAG_ENCRYPT_DATA) != 0) {
+      if (blob == null || blob!.length < 16) {
+        throw SmbProtocolDecodingException("Not enough data for session key");
+      }
+    }
+
     return bufferIndex - start;
   }
 
@@ -75,4 +88,6 @@ class Smb2SessionSetupResponse extends ServerMessageBlock2Response {
             (SMB2_SESSION_FLAGS_IS_GUEST | SMB2_SESSION_FLAGS_IS_NULL)) !=
         0;
   }
+
+  int get sessionFlags => _sessionFlags;
 }

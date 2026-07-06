@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'connect/impl/smb2/smb2_constants.dart';
 
 enum DialectVersion {
@@ -24,10 +27,9 @@ enum DialectVersion {
 
   const DialectVersion(this.smb2, this.dialect);
 
-  bool isSMB2() {
-    return smb2;
-  }
+  bool get isSMB2 => smb2;
 
+  /// DialectVersion getDialect
   int getDialect() {
     if (!smb2) {
       throw Error(); //"new UnsupportedOperationException()");

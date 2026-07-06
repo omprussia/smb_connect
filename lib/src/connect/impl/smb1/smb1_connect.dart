@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -38,10 +41,17 @@ import 'package:smb_connect/src/smb_constants.dart';
 class Smb1Connect extends SmbConnect {
   Smb1Connect(super.configuration, super.transport);
 
+  Smb1Session? _session;
+
   @override
   Smb1Session initSession() {
-    var session = Smb1Session(transport.config, transport);
-    return session;
+    _session ??= Smb1Session(transport.config, transport);
+    return _session!;
+  }
+
+  @override
+  Future closeProtocolResources() async {
+    await _session?.close();
   }
 
   @override
@@ -59,6 +69,10 @@ class Smb1Connect extends SmbConnect {
 
   @override
   Future<SmbFile> file(String path) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     var infoLevel = FileInformation.FILE_STANDARD_INFO;
     String share = SmbConnect.getShare(path);
     var uncPath = SmbConnect.getUncPath(path);
@@ -100,6 +114,10 @@ class Smb1Connect extends SmbConnect {
 
   @override
   Future<SmbFile> createFile(String path) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     String share = SmbConnect.getShare(path);
     var uncPath = SmbConnect.getUncPath(path);
 
@@ -109,14 +127,18 @@ class Smb1Connect extends SmbConnect {
     int sharing = SmbConstants.FILE_NO_SHARE;
     int attrs = SmbConstants.ATTR_NORMAL;
 
-    final res = await _openFile(path, share, uncPath,
-        openFlags: flags, access: access, sharing: sharing, attrs: attrs);
+    (int, SmbFile) res;
+    res = await _openFile(path, share, uncPath, openFlags: flags, access: access, sharing: sharing, attrs: attrs);
     await _closeFile(share, path, res.$1);
     return res.$2;
   }
 
   @override
   Future<SmbFile> createFolder(String path) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     String share = SmbConnect.getShare(path);
     var uncPath = SmbConnect.getUncPath(path);
     SmbTree tree = await shareTree(share);
@@ -135,6 +157,10 @@ class Smb1Connect extends SmbConnect {
 
   @override
   Future<SmbFile> delete(SmbFile file) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     if (!file.canWrite()) {
       throw "Access denied";
       // return false;
@@ -170,6 +196,10 @@ class Smb1Connect extends SmbConnect {
   @override
   Future<SmbFile> rename(SmbFile srcFile, String dstPath,
       {bool replace = false}) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     String dstShare = SmbConnect.getShare(dstPath);
     if (srcFile.share != dstShare) {
       throw "Can't rename between different ${srcFile.share} != $dstShare";
@@ -192,17 +222,19 @@ class Smb1Connect extends SmbConnect {
 
   @override
   Future<List<SmbFile>> listShares() async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     String share = SmbConnect.IPC_SHARE;
     String path = SmbConnect.IPC_PATH;
     var tree = await shareTree(share);
     String uncPath = SmbConnect.getUncPath(path);
-
-    var shareFile = await _openFile(path, share, uncPath,
-        openFlags: DcerpcBase.pipeFlags,
-        access: DcerpcBase.pipeAccess,
-        sharing: SmbConstants.DEFAULT_SHARING,
-        attrs: SmbConstants.ATTR_NORMAL);
-
+    (int, SmbFile) shareFile = await _openFile(path, share, uncPath,
+          openFlags: DcerpcBase.pipeFlags,
+          access: DcerpcBase.pipeAccess,
+          sharing: SmbConstants.DEFAULT_SHARING,
+          attrs: SmbConstants.ATTR_NORMAL);
     DcerpcSmb1 dcerpc = DcerpcSmb1(transport, tree, shareFile.$1);
 
     final msrpc = MsrpcShareEnum(host);
@@ -221,6 +253,10 @@ class Smb1Connect extends SmbConnect {
   @override
   Future<List<SmbFile>> listFiles(SmbFile folder,
       [String wildcard = "*"]) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     var tree = await shareTree(folder.share);
     int searchAttributes = SmbConstants.ATTR_DIRECTORY |
         SmbConstants.ATTR_HIDDEN |
@@ -293,8 +329,7 @@ class Smb1Connect extends SmbConnect {
     final req = SmbComClose(transport.config, fid, lastWriteTime);
     final resp = SmbComBlankResponse(transport.config);
     tree.prepare(req);
-    await tree.transport
-        .sendrecv(req, response: resp, params: {RequestParam.NO_RETRY});
+    await tree.transport.sendrecv(req, response: resp, params: {RequestParam.NO_RETRY});
 
     if (resp.errorCode != 0) {
       throw "Can't close file $path";
@@ -304,33 +339,38 @@ class Smb1Connect extends SmbConnect {
   @override
   Future<Stream<Uint8List>> openRead(SmbFile file,
       [int? start, int? end]) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     int access = SmbConstants.O_RDONLY;
     int openFlags = 0;
     int sharing = SmbConstants.DEFAULT_SHARING;
     int attrs = SmbConstants.ATTR_NORMAL;
 
     SmbTree tree = await shareTree(file.share);
-
-    final res = await _openFile(file.path, file.share, file.uncPath,
-        openFlags: openFlags, access: access, sharing: sharing, attrs: attrs);
-
+    (int, SmbFile) res = await _openFile(file.path, file.share, file.uncPath,
+          openFlags: openFlags, access: access, sharing: sharing, attrs: attrs);
     start = start ?? 0;
     end = end ?? res.$2.size;
     int length = end - start;
-    return smbOpenRead(file, tree, null, res.$1, start, length);
+    return smbOpenRead(file, tree, null, res.$1, start, configuration, length);
   }
 
   @override
   Future<IOSink> openWrite(SmbFile file, {bool append = false}) async {
-    if (!file.isExists) {
-      file = await create(file);
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
     }
 
-    final res = await _openFile(file.path, file.share, file.uncPath,
-        openFlags: 0,
-        access: SmbConstants.FILE_WRITE_DATA,
-        sharing: SmbConstants.DEFAULT_SHARING,
-        attrs: SmbConstants.ATTR_NORMAL);
+    if (!file.isExist) {
+      file = await create(file);
+    }
+    (int, SmbFile) res = await _openFile(file.path, file.share, file.uncPath,
+          openFlags: 0,
+          access: SmbConstants.FILE_WRITE_DATA,
+          sharing: SmbConstants.DEFAULT_SHARING,
+          attrs: SmbConstants.ATTR_NORMAL);
 
     var tree = await shareTree(res.$2.share);
     int position = append ? res.$2.size : 0;
@@ -351,9 +391,12 @@ class Smb1Connect extends SmbConnect {
   @override
   Future<RandomAccessFile> open(SmbFile file,
       {FileMode mode = FileMode.read}) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     var tree = await shareTree(file.share);
-    Smb1RandomAccessFileController controller = Smb1RandomAccessFileController(
-        file, tree, mode, _openFile, isCapabilitiyNtSMBS());
+    Smb1RandomAccessFileController controller = Smb1RandomAccessFileController(file, tree, mode, _openFile, isCapabilitiyNtSMBS(), configuration);
     return SmbRandomAccessFile(file, controller);
   }
 }

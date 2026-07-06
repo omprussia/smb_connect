@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'package:smb_connect/src/smb/nt_status.dart';
 import 'package:smb_connect/src/utils/strings.dart';
 
@@ -109,6 +112,9 @@ class NdrException extends SmbConnectException {
 
 class SmbException extends Error {
   static const int serialVersionUID = 484863569441792249;
+
+  @override
+  String toString() => "SmbException! \n  $message\n";
 
   static Map<int, String> _buildErrorCodeMessages() {
     Map<int, String> res = {};

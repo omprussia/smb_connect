@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -7,7 +10,6 @@ import 'package:smb_connect/src/connect/smb_stream_consumer.dart';
 import 'package:smb_connect/src/connect/impl/smb2/io/smb2_write_request.dart';
 import 'package:smb_connect/src/connect/impl/smb2/io/smb2_write_response.dart';
 import 'package:smb_connect/src/smb/nt_status.dart';
-import 'package:smb_connect/src/smb/request_param.dart';
 
 class Smb2StreamConsumer extends SmbStreamConsumer {
   final Uint8List fileId;
@@ -41,8 +43,7 @@ class Smb2StreamConsumer extends SmbStreamConsumer {
       );
 
       tree.prepare(wr);
-      Smb2WriteResponse resp =
-          await tree.transport.sendrecv(wr, params: {RequestParam.NO_RETRY});
+      Smb2WriteResponse resp = await tree.transport.sendrecv(wr);
       if (resp.status != NtStatus.NT_STATUS_OK) {
         throw SmbException.getMessageByCode(resp.status);
       }

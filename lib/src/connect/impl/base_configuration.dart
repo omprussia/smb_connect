@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -80,7 +83,7 @@ class BaseConfiguration implements Configuration {
   @override
   final int listCount;
   @override
-  final int maximumBufferSize;
+  int maximumBufferSize;
   @override
   final int transactionBufferSize;
   @override
@@ -99,14 +102,14 @@ class BaseConfiguration implements Configuration {
     this.debugPrintLowLevel = false,
     this.forceSmb1 = false,
     this.minimumVersion = DialectVersion.SMB1,
-    this.maximumVersion = DialectVersion.SMB210,
+    this.maximumVersion = DialectVersion.SMB311,
     this.isPort139FailoverEnabled = false,
     this.isUseBatching = false,
     this.isUseUnicode = true,
     this.listSize = 65435,
     this.listCount = 200,
-    this.maximumBufferSize = 0x10000,
-    this.transactionBufferSize = 0xFFFF - 512,
+    this.maximumBufferSize = SmbConstants.DEFAULT_MAX_BUF_SIZE,
+    this.transactionBufferSize = SmbConstants.DEFAULT_TRANS_BUF_SIZE,
     this.bufferCacheSize = 16,
     this.sendBufferSize = SmbConstants.DEFAULT_SND_BUF_SIZE,
     this.receiveBufferSize = SmbConstants.DEFAULT_RCV_BUF_SIZE,
@@ -152,6 +155,11 @@ class BaseConfiguration implements Configuration {
   }
 
   @override
+  void setMaximumBufferSizeInKB(int kilobytes) {
+    maximumBufferSize = kilobytes * 1024;
+  }
+
+  @override
   int getBatchLimit(int cmd) {
     if (cmd == SmbComConstants.SMB_COM_QUERY_INFORMATION) {
       return 0;
@@ -177,4 +185,9 @@ class BaseConfiguration implements Configuration {
   // int? doGetBatchLimit(String cmd) {
   //   return null;
   // }
+  @override
+  bool isEncrypted = false;
+
+  @override
+  bool get requireEncryption => true;
 }

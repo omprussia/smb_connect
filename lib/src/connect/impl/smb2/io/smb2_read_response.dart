@@ -1,15 +1,22 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:math';
 import 'dart:typed_data';
+import 'package:smb_connect/src/configuration.dart';
 import 'package:smb_connect/src/utils/base.dart';
 import 'package:smb_connect/src/exceptions.dart';
-import 'package:smb_connect/src/connect/impl/smb2/server_message_block2_response.dart';
-import 'package:smb_connect/src/connect/impl/smb2/smb2_constants.dart';
-import 'package:smb_connect/src/connect/smb_util.dart';
 import 'package:smb_connect/src/smb/nt_status.dart';
+import 'package:smb_connect/src/connect/smb_util.dart';
 import 'package:smb_connect/src/utils/extensions.dart';
+import 'package:smb_connect/src/connect/impl/smb2/smb2_constants.dart';
+import 'package:smb_connect/src/connect/impl/smb2/server_message_block2_response.dart';
 
 class Smb2ReadResponse extends ServerMessageBlock2Response {
-  static const int OVERHEAD = Smb2Constants.SMB2_HEADER_LENGTH + 16;
+  static int overhead(Configuration config) {
+    int baseOverhead = Smb2Constants.SMB2_HEADER_LENGTH + 16;
+    return config.isEncrypted ? baseOverhead + 8 : baseOverhead;
+  }
 
   int dataRemaining = 0;
   int dataLength = 0;
@@ -23,6 +30,11 @@ class Smb2ReadResponse extends ServerMessageBlock2Response {
   @protected
   int writeBytesWireFormat(Uint8List dst, int dstIndex) {
     return 0;
+  }
+
+  @override
+  int getCommand() {
+    return Smb2Constants.SMB2_READ;
   }
 
   @override
@@ -47,7 +59,7 @@ class Smb2ReadResponse extends ServerMessageBlock2Response {
     int dataStart = getHeaderStart() + dataOffset;
 
     if (dataLength + outputBufferOffset > outputBuffer.length) {
-      throw SmbProtocolDecodingException("Buffer to small for read response");
+      throw SmbProtocolDecodingException("Buffer too small for read response");
     }
     byteArrayCopy(
         src: buffer,

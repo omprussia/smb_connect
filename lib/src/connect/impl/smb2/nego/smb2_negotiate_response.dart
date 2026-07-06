@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:smb_connect/src/connect/impl/smb2/session/smb2_session_setup_response.dart';
 import 'package:smb_connect/src/exceptions.dart';
 import 'package:smb_connect/src/configuration.dart';
 import 'package:smb_connect/src/dialect_version.dart';
@@ -91,7 +95,7 @@ class Smb2NegotiateResponse extends ServerMessageBlock2Response
 
     DialectVersion? selected;
     for (DialectVersion dv in DialectVersion.values) {
-      if (!dv.isSMB2()) {
+      if (!dv.isSMB2) {
         continue;
       }
       if (dv.getDialect() == dialectRevision) {
@@ -124,12 +128,9 @@ class Smb2NegotiateResponse extends ServerMessageBlock2Response
     }
 
     int maxBufferSize = config.transactionBufferSize;
-    maxReadSize = min(maxBufferSize - Smb2ReadResponse.OVERHEAD,
-            min(config.receiveBufferSize, maxReadSize)) &
-        ~0x7;
-    maxWriteSize = min(maxBufferSize - Smb2WriteRequest.OVERHEAD,
-            min(config.sendBufferSize, maxWriteSize)) &
-        ~0x7;
+    maxReadSize =
+        min(maxBufferSize - Smb2ReadResponse.overhead(config), min(config.receiveBufferSize, maxReadSize)) & ~0x7;
+    maxWriteSize = min(maxBufferSize - Smb2WriteRequest.OVERHEAD, min(config.sendBufferSize, maxWriteSize)) & ~0x7;
     maxTransactSize = min(maxBufferSize - 512, maxTransactSize) & ~0x7;
 
     return true;
@@ -180,7 +181,9 @@ class Smb2NegotiateResponse extends ServerMessageBlock2Response
       // log.error("Missing preauth negotiate context");
       return false;
     }
-    if (!foundEnc && (caps & Smb2Constants.SMB2_GLOBAL_CAP_ENCRYPTION) != 0) {
+    if (!foundEnc &&
+        (caps & Smb2Constants.SMB2_GLOBAL_CAP_ENCRYPTION) != 0 &&
+        selectedDialect?.atLeast(DialectVersion.SMB311) == true) {
       // log.error("Missing encryption negotiate context");
       return false;
     } else if (!foundEnc) {
@@ -285,6 +288,12 @@ class Smb2NegotiateResponse extends ServerMessageBlock2Response
   @override
   @protected
   int readBytesWireFormat(Uint8List buffer, int bufferIndex) {
+    int flags = SMBUtil.readInt2(buffer, bufferIndex + 2);
+
+    if ((flags & Smb2SessionSetupResponse.SMB2_SESSION_FLAG_ENCRYPT_DATA) != 0) {
+      config.isEncrypted = true;
+    }
+
     int start = bufferIndex;
 
     int structureSize = SMBUtil.readInt2(buffer, bufferIndex);
@@ -349,8 +358,7 @@ class Smb2NegotiateResponse extends ServerMessageBlock2Response
         negotiateContextOffset != 0 &&
         negotiateContextCount != 0) {
       int ncpos = getHeaderStart() + negotiateContextOffset;
-      List<NegotiateContextResponse?> contexts =
-          List.generate(length, (index) => null);
+      List<NegotiateContextResponse?> contexts = List<NegotiateContextResponse?>.filled(negotiateContextCount, null);
       for (int i = 0; i < negotiateContextCount; i++) {
         int type = SMBUtil.readInt2(buffer, ncpos);
         int dataLen = SMBUtil.readInt2(buffer, ncpos + 2);
@@ -358,8 +366,12 @@ class Smb2NegotiateResponse extends ServerMessageBlock2Response
         ncpos += 4; // Reserved
         NegotiateContextResponse? ctx = createContext(type);
         if (ctx != null) {
-          ctx.decode(buffer, ncpos, dataLen);
-          contexts[i] = ctx;
+          try {
+            ctx.decode(buffer, ncpos, dataLen);
+            contexts[i] = ctx;
+          } catch (e) {
+            print("Ctx arr error: $e");
+          }
         }
         ncpos += dataLen;
         if (i != negotiateContextCount - 1) {

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/exceptions.dart';
@@ -69,10 +72,7 @@ abstract class DcerpcBase {
     msg.flags = 3;
     msg.callId = _msgNum.incrementAndGet();
     msg.encode(buf);
-    // int off = 0;
-    // int length = msg.length;
     int n = await doSendRecieve(out, 0, msg.length, inB);
-    // print(n);
 
     if (n != 0) {
       NdrBuffer hdrBuf = NdrBuffer(inB, 0);

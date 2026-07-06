@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 class Smb2Constants {
@@ -8,6 +11,13 @@ class Smb2Constants {
   /// for requests and the writeXxxWireFormat for responses are not implemented
   /// and simply return 0. These would need to be completed for a server
   /// implementation.
+
+  static const int NET_BIOS_HEADER_LENGTH = 4;
+  static const int PREAUTH_HASH_VALUE_LENGTH = 64;
+
+  static const int AES_CCM_REAL_NONCE_LENGTH = 11;
+  static const int AES_GCM_REAL_NONCE_LENGTH = 12;
+
   static const int SMB2_NEGOTIATE = 0x00;
   static const int SMB2_SESSION_SETUP = 0x01;
   static const int SMB2_LOGOFF = 0x02;
@@ -156,6 +166,10 @@ class Smb2Constants {
     0xFF,
     0xFF
   ]);
+
+  static const int SMB2_TRANSFORM_HEADER_PROTOCOL_ID = 0x424D53FD;
+  static const int SMB2_TRANSFORM_HEADER_LENGTH = 52;
+  static const int SMB2_FLAGS_TRANSFORM_ENCRYPTED = 0x0001;
 
   static const int UNSPECIFIED_TREEID = 0xFFFFFFFF;
 

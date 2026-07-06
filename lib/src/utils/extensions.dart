@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -168,6 +171,8 @@ void byteArrayCopy(
     required int dstOffset,
     int? length}) {
   int len = length ?? src.length;
+  len = min(len, src.length - srcOffset);
+  len = min(len, dst.length - dstOffset);
   for (int i = 0; i < len; i++) {
     dst[dstOffset + i] = src[srcOffset + i];
   }

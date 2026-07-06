@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/buffer_cache.dart';
@@ -16,6 +19,8 @@ abstract class Configuration {
 
   /// random source to use
   SecureRandom get random;
+
+  bool get requireEncryption;
 
   BufferCache get bufferCache;
 
@@ -124,10 +129,15 @@ abstract class Configuration {
   /// negotiation, SMB encryption is not implemented yet.
   /// whether SMB encryption is enabled, default false
   // bool get isEncryptionEnabled;
-  static const isEncryptionEnabled = false;
+  static const isEncryptionEnabled = true;
 
   /// the maximum size of IO buffers, limits the maximum message size
   int get maximumBufferSize;
+
+  /// set the maximum size of IO buffers
+  set maximumBufferSize(int value);
+
+  void setMaximumBufferSizeInKB(int kilobytes);
 
   /// maximum data size for SMB transactions default
   int get transactionBufferSize;
@@ -169,4 +179,5 @@ abstract class Configuration {
   static const String guestPassword = "";
 
   // static const isDisablePlainTextPasswords =
+  bool isEncrypted = false;
 }

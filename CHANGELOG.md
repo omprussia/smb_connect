@@ -1,10 +1,15 @@
+## 0.1.0 SMB3 implementation
+ - Add SMB 3.0.0, 3.0.2, 3.1.1 with encryption/
+ - Fix some operations.
+ - Improved SMB2 speed
+
 ## 0.0.9 Connect fixes.
  - Check auth while connect;
- 
+
 ## 0.0.8 Add createFolder & bug fixes.
  - Add createFolder operation.
  - Bug fix. Operation listFiles did not close the folder.
- - minnor bug fixes.
+ - minor bug fixes.
 
 ## 0.0.7 Auth bug fix.
  - smb1 auth bug fixes.

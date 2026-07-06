@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -32,10 +35,12 @@ import 'package:smb_connect/src/utils/extensions.dart';
 class Smb2Connect extends SmbConnect {
   Smb2Connect(super.configuration, super.transport);
 
+  Smb2Session? _session;
+
   @override
   Smb2Session initSession() {
-    var session = Smb2Session(transport.config, transport);
-    return session;
+    _session ??= Smb2Session(transport.config, transport);
+    return _session!;
   }
 
   @override
@@ -43,6 +48,11 @@ class Smb2Connect extends SmbConnect {
     var session = initSession();
     var tree = Smb2Tree(transport, session, share, null);
     return tree;
+  }
+
+  @override
+  Future closeProtocolResources() async {
+    await _session?.close();
   }
 
   Future<Smb2CreateResponse> openCloseRequest({
@@ -56,6 +66,10 @@ class Smb2Connect extends SmbConnect {
     required int shareAccess,
     ServerMessageBlock2? cmd,
   }) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     SmbTree tree = await shareTree(share);
     Smb2CreateRequest createReq = Smb2CreateRequest(configuration, uncPath);
     createReq.setCreateDisposition(createDisposition);
@@ -87,6 +101,10 @@ class Smb2Connect extends SmbConnect {
       required int fileAttributes,
       required int desiredAccess,
       required int shareAccess}) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+
     String share = SmbConnect.getShare(path);
     String uncPath = SmbConnect.getUncPath(path);
     var createResp = await openCloseRequest(
@@ -122,6 +140,9 @@ class Smb2Connect extends SmbConnect {
 
   @override
   Future<SmbFile> file(String path) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     return await openCloseFile(
         path: path,
         createDisposition: Smb2Constants.FILE_OPEN,
@@ -134,6 +155,9 @@ class Smb2Connect extends SmbConnect {
 
   @override
   Future<SmbFile> createFile(String path) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     return await openCloseFile(
         path: path,
         createDisposition: Smb2Constants.FILE_OPEN_IF,
@@ -145,6 +169,9 @@ class Smb2Connect extends SmbConnect {
 
   @override
   Future<SmbFile> createFolder(String path) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     return await openCloseFile(
       path: path,
       createDisposition: Smb2Constants.FILE_OPEN_IF,
@@ -157,6 +184,9 @@ class Smb2Connect extends SmbConnect {
 
   @override
   Future<SmbFile> delete(SmbFile file) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     if (!file.canWrite()) {
       throw "Access denied";
     }
@@ -188,14 +218,17 @@ class Smb2Connect extends SmbConnect {
   @override
   Future<SmbFile> rename(SmbFile srcFile, String dstPath,
       {bool replace = false}) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     var dstFile = await file(dstPath);
-    if (dstFile.isExists && !replace) {
+    if (dstFile.isExist && !replace) {
       throw "File ${dstFile.path} already exists!";
     }
     if (srcFile.share != dstFile.share) {
       throw "Cannot rename between different shares: ${srcFile.share} != ${dstFile.share}.";
     }
-    if (dstFile.isExists) {
+    if (dstFile.isExist) {
       await delete(dstFile);
     }
     final fi = FileRenameInformation2(dstFile.uncPath.substring(1), replace);
@@ -220,6 +253,9 @@ class Smb2Connect extends SmbConnect {
 
   @override
   Future<List<SmbFile>> listShares() async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     String share = SmbConnect.IPC_SHARE;
     String path = SmbConnect.IPC_PATH;
     var tree = await shareTree(share);
@@ -254,6 +290,9 @@ class Smb2Connect extends SmbConnect {
   @override
   Future<List<SmbFile>> listFiles(SmbFile folder,
       [String wildcard = "*"]) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     var tree = await shareTree(folder.share);
     int searchAttributes = SmbConstants.ATTR_DIRECTORY |
         SmbConstants.ATTR_HIDDEN |
@@ -277,6 +316,9 @@ class Smb2Connect extends SmbConnect {
       required int openFlags,
       required int sharing,
       required int attrs}) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     SmbTree tree = await shareTree(file.share);
 
     int flags = openFlags;
@@ -307,6 +349,9 @@ class Smb2Connect extends SmbConnect {
   @override
   Future<Stream<Uint8List>> openRead(SmbFile file,
       [int? start, int? end]) async {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
     var resp = await openFile(file,
         access: SmbConstants.O_RDONLY,
         openFlags: 0,
@@ -320,12 +365,15 @@ class Smb2Connect extends SmbConnect {
     start = start ?? 0;
     end = end ?? resp.getSize(); // ?? file.size;
     int length = end - start;
-    return smbOpenRead(file, tree, resp.fileId, 0, start, length);
+    return smbOpenRead(file, tree, resp.fileId, 0, start, configuration, length);
   }
 
   @override
   Future<IOSink> openWrite(SmbFile file, {bool append = false}) async {
-    if (!file.isExists) {
+    if (!isConnected()) {
+      throw SmbException("Connection is not established");
+    }
+    if (!file.isExist) {
       file = await create(file);
     }
     var resp = await openFile(file,
@@ -349,7 +397,7 @@ class Smb2Connect extends SmbConnect {
     // SmbFileReader? reader;
     // SmbWriter? writer;
     Smb2RandomAccessFileController controller =
-        Smb2RandomAccessFileController(file, tree, mode, openFile);
+        Smb2RandomAccessFileController(file, tree, mode, openFile, super.configuration);
     // if (mode == FileMode.read ||
     //     mode == FileMode.write ||
     //     mode == FileMode.append) {

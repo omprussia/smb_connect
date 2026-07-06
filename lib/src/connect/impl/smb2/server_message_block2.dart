@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/exceptions.dart';
@@ -352,19 +355,32 @@ abstract class ServerMessageBlock2 implements CommonServerMessageBlock {
     // these are common between SYNC/ASYNC
     SMBUtil.readInt4(buffer, bufferIndex);
     bufferIndex += 4;
-    SMBUtil.readInt2(buffer, bufferIndex);
-    creditCharge = SMBUtil.readInt2(buffer, bufferIndex + 2);
-    bufferIndex += 4;
+
+    int structureSize = SMBUtil.readInt2(buffer, bufferIndex);
+    bufferIndex += 2;
+
+    if (structureSize != 64) {
+      throw SmbProtocolDecodingException("Structure size is not 64 (got $structureSize)");
+    }
+
+    creditCharge = SMBUtil.readInt2(buffer, bufferIndex);
+    bufferIndex += 2;
+
     status = SMBUtil.readInt4(buffer, bufferIndex);
     bufferIndex += 4;
+
     command = SMBUtil.readInt2(buffer, bufferIndex);
-    credit = SMBUtil.readInt2(buffer, bufferIndex + 2);
-    bufferIndex += 4;
+    bufferIndex += 2;
+
+    credit = SMBUtil.readInt2(buffer, bufferIndex);
+    bufferIndex += 2;
 
     flags = SMBUtil.readInt4(buffer, bufferIndex);
     bufferIndex += 4;
+
     nextCommand = SMBUtil.readInt4(buffer, bufferIndex);
     bufferIndex += 4;
+
     mid = SMBUtil.readInt8(buffer, bufferIndex);
     bufferIndex += 8;
 

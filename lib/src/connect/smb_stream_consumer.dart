@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:async';
 
 import 'package:smb_connect/src/connect/smb_file.dart';
@@ -18,14 +21,27 @@ abstract class SmbStreamConsumer implements StreamConsumer<List<int>> {
     subscription = stream.listen(
       (event) async {
         subscription.pause();
-        await writeToFile(event);
-        subscription.resume();
+        try {
+          await writeToFile(event);
+          subscription.resume();
+        } catch (e, stackTrace) {
+          await subscription.cancel();
+          completer.completeError(e, stackTrace);
+        }
       },
-      onDone: completer.complete,
-      onError: completer.completeError,
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      },
+      onError: (error, stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      },
     );
 
-    return await completer.future;
+    return completer.future;
   }
 
   @override

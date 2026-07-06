@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
+
 import 'package:charset/charset.dart';
 import 'package:smb_connect/src/utils/encoding.dart';
 
@@ -6,11 +10,13 @@ import 'package:smb_connect/src/utils/encoding.dart';
 abstract class SmbConstants {
   static const int DEFAULT_PORT = 445;
 
+  static const int DEFAULT_MAX_BUF_SIZE = 1 * 1024 * 1024;
+  static const int DEFAULT_TRANS_BUF_SIZE = 1 * 1024 * 1024;
   static const int DEFAULT_MAX_MPX_COUNT = 10;
   static const int DEFAULT_RESPONSE_TIMEOUT = 30000;
   static const int DEFAULT_SO_TIMEOUT = 10000; //35000;
-  static const int DEFAULT_RCV_BUF_SIZE = 0xFFFF;
-  static const int DEFAULT_SND_BUF_SIZE = 0xFFFF;
+  static const int DEFAULT_RCV_BUF_SIZE = 1024 * 1024;
+  static const int DEFAULT_SND_BUF_SIZE = 1024 * 1024;
   // static const int DEFAULT_NOTIFY_BUF_SIZE = 1024;
 
   // static const int DEFAULT_SSN_LIMIT = 250;
@@ -151,6 +157,9 @@ abstract class SmbConstants {
   /// Default sharing mode for files
   static const int DEFAULT_SHARING =
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+  /// represents timeout time to wait before the next file opening try.
+  static const int FILE_OPEN_TIMEOUT_TIME = 100;
 
   /// represents is a regular file or directory.
   static const int TYPE_FILESYSTEM = 0x01;

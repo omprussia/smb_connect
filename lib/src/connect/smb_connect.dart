@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -23,8 +26,11 @@ import 'package:smb_connect/src/utils/strings.dart';
 enum ForceProtocol { auto, smb1, smb2 }
 
 abstract class SmbConnect {
-  static Credentials _buildCredentials(
-      String? username, String? password, String? domain) {
+  bool _isConnected = false;
+
+  bool isConnected() => _isConnected;
+
+  static Credentials _buildCredentials(String? username, String? password, String? domain) {
     if (username != null && password != null && domain != null) {
       return NtlmPasswordAuthenticator(
         type: AuthenticationType.USER,
@@ -64,22 +70,28 @@ abstract class SmbConnect {
     // Credentials credentials,
     String host, {
     Function(SmbConnect)? onDisconnect,
+    int? numberOfAttemptsToDeliverMessage,
   }) async {
-    SmbTransport transport = SmbTransport(config, host);
+    SmbTransport transport = SmbTransport(config, host, numberOfAttemptsToDeliverMessage ?? 5);
     if (!await transport.ensureConnected()) {
       throw "Can't connect to $host";
     }
     SmbConnect connect;
-    if (!transport.isSMB2()) {
-      connect = Smb1Connect(config, transport);
-    } else {
+    if (transport.isSMB2()) {
       connect = Smb2Connect(config, transport);
+    } else {
+      connect = Smb1Connect(config, transport);
     }
     final session = connect.initSession();
-    await session.setup();
+    if (await session.setup()) {
+      connect._isConnected = true;
+    } else {
+      throw "Failed to establish session";
+    }
 
     if (onDisconnect != null) {
       transport.onDisconnect = (_) {
+        connect._isConnected = false;
         onDisconnect.call(connect);
       };
     }
@@ -91,28 +103,31 @@ abstract class SmbConnect {
     required String username,
     required String password,
     required String domain,
+    DialectVersion maxDialect = DialectVersion.SMB311,
+    DialectVersion minDialect = DialectVersion.SMB1,
     bool debugPrint = false,
     bool debugPrintLowLevel = false,
     bool forceSmb1 = false,
     Function(SmbConnect)? onDisconnect,
-  }) async {
-    final creds = _buildCredentials(username, password, domain);
-    return await connect(
+    int? numberOfAttemptsToDeliverMessage,
+  }) async =>
+      await connect(
         BaseConfiguration(
-          credentials: creds,
+          credentials: _buildCredentials(username, password, domain),
           username: username,
           password: password,
           domain: domain,
           bufferCacheSize: 0x1FFF,
           debugPrint: debugPrint,
           debugPrintLowLevel: debugPrintLowLevel,
-          forceSmb1: forceSmb1,
-          maximumVersion:
-              forceSmb1 ? DialectVersion.SMB1 : DialectVersion.SMB210,
+          forceSmb1: (maxDialect == DialectVersion.SMB1) ? true : forceSmb1,
+          maximumVersion: forceSmb1 ? DialectVersion.SMB1 : maxDialect,
+          minimumVersion: forceSmb1 ? DialectVersion.SMB1 : minDialect,
         ),
         host,
-        onDisconnect: onDisconnect);
-  }
+        onDisconnect: onDisconnect,
+        numberOfAttemptsToDeliverMessage: numberOfAttemptsToDeliverMessage,
+      );
 
   final Configuration configuration;
   final SmbTransport transport;
@@ -147,8 +162,12 @@ abstract class SmbConnect {
     for (var tree in trees) {
       await tree.close();
     }
+    await closeProtocolResources();
     await transport.close();
+    _isConnected = false;
   }
+
+  Future closeProtocolResources() async {}
 
   Future<SmbFile> file(String path);
 

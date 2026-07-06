@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/connect/impl/smb1/com/smb_com_write.dart';
@@ -9,6 +12,7 @@ import 'package:smb_connect/src/connect/smb_file_stream.dart';
 import 'package:smb_connect/src/connect/smb_random_access_file.dart';
 import 'package:smb_connect/src/connect/smb_stream_consumer.dart';
 import 'package:smb_connect/src/smb_constants.dart';
+import 'package:smb_connect/src/configuration.dart';
 
 typedef OpenFileSmb1Fuction = Future<(int, SmbFile)> Function(
     String path, String share, String uncPath,
@@ -21,6 +25,7 @@ class Smb1RandomAccessFileController extends SmbRandomAccessFileController {
   final OpenFileSmb1Fuction openFile;
   final bool isCapabilitiyNtSMBS;
   int fid = 0;
+  Configuration config;
 
   Smb1RandomAccessFileController(
     super.file,
@@ -28,6 +33,7 @@ class Smb1RandomAccessFileController extends SmbRandomAccessFileController {
     super.mode,
     this.openFile,
     this.isCapabilitiyNtSMBS,
+    this.config,
   );
 
   @override
@@ -46,7 +52,7 @@ class Smb1RandomAccessFileController extends SmbRandomAccessFileController {
 
   @override
   Future<int> read(Uint8List buff, int offset, int length) {
-    return smbReadFromFile(file, tree, null, fid, buff, offset, 0, length);
+    return smbReadFromFile(file, tree, null, fid, buff, offset, 0, length, config);
   }
 
   @override

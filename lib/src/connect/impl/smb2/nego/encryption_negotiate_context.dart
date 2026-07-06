@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/connect/impl/smb2/nego/negotiate_context_request.dart';
 import 'package:smb_connect/src/connect/impl/smb2/nego/negotiate_context_response.dart';
+import 'package:smb_connect/src/connect/impl/smb2/server_message_block2.dart';
 import 'package:smb_connect/src/connect/smb_util.dart';
 
 class EncryptionNegotiateContext
@@ -56,6 +60,6 @@ class EncryptionNegotiateContext
 
   @override
   int size() {
-    return 4 + (ciphers != null ? 2 * ciphers!.length : 0);
+    return ServerMessageBlock2.size8(4 + (ciphers != null ? 2 * ciphers!.length : 0));
   }
 }

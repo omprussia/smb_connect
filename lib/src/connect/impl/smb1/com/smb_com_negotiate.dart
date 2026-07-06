@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 import 'package:smb_connect/src/connect/impl/smb1/smb_com_constants.dart';
 import 'package:smb_connect/src/utils/base.dart';
@@ -16,9 +19,9 @@ class SmbComNegotiate extends ServerMessageBlock
       : super(config, command: SmbComConstants.SMB_COM_NEGOTIATE) {
     setFlags2(config.flags2);
 
-    if (config.minimumVersion.isSMB2()) {
+    if (config.minimumVersion.isSMB2) {
       dialects = ["SMB 2.???", "SMB 2.002"];
-    } else if (config.maximumVersion.isSMB2()) {
+    } else if (config.maximumVersion.isSMB2) {
       dialects = ["NT LM 0.12", "SMB 2.???", "SMB 2.002"];
     } else {
       dialects = ["NT LM 0.12"];

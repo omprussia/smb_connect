@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/configuration.dart';
@@ -8,6 +11,7 @@ import 'package:smb_connect/src/connect/impl/smb2/server_message_block2_request.
 import 'package:smb_connect/src/connect/impl/smb2/smb2_constants.dart';
 import 'package:smb_connect/src/connect/common/smb_negotiation_request.dart';
 import 'package:smb_connect/src/connect/smb_util.dart';
+import 'package:smb_connect/src/exceptions.dart';
 import 'package:smb_connect/src/utils/base.dart';
 import 'package:smb_connect/src/utils/extensions.dart';
 
@@ -18,7 +22,7 @@ import 'preauth_integrity_negotiate_context.dart';
 class Smb2NegotiateRequest
     extends ServerMessageBlock2Request<Smb2NegotiateResponse>
     implements SmbNegotiationRequest {
-  late final List<int> dialects;
+  List<int> dialects = [];
   int capabilities = 0;
   final Uint8List clientGuid = Uint8List(16);
   final int securityMode;
@@ -34,37 +38,39 @@ class Smb2NegotiateRequest
         // config.getMaximumVersion() != null &&
         config.maximumVersion.atLeast(DialectVersion.SMB300)) {
       capabilities |= Smb2Constants.SMB2_GLOBAL_CAP_ENCRYPTION;
+
+      if (
+        config.maximumVersion.atLeast(DialectVersion.SMB311)) {
+        negotiateContexts.add(EncryptionNegotiateContext(
+          ciphers: [
+            EncryptionNegotiateContext.CIPHER_AES128_GCM,
+            EncryptionNegotiateContext.CIPHER_AES128_CCM,
+          ],
+        ));
+      }
     }
 
-    Set<DialectVersion> dvs = DialectVersion.range(
-        DialectVersion.max(DialectVersion.SMB202, config.minimumVersion),
-        config.maximumVersion);
-
-    dialects = dvs.map((e) => e.getDialect()).toList();
+    DialectVersion minExceptSmb1 = config.minimumVersion;
+    if (minExceptSmb1 == DialectVersion.SMB1) {
+      minExceptSmb1 = DialectVersion.SMB202;
+    }
+    // A set of dialects that will be
+    // offered to the server
+    Set<DialectVersion> dvs = DialectVersion.range(minExceptSmb1, config.maximumVersion);
+    for (DialectVersion dialectVersion in dvs) {
+      dialects.add(dialectVersion.getDialect());
+    }
 
     if (config.maximumVersion.atLeast(DialectVersion.SMB210)) {
-      byteArrayCopy(
-          src: config.machineId,
-          srcOffset: 0,
-          dst: clientGuid,
-          dstOffset: 0,
-          length: clientGuid.length);
+      byteArrayCopy(src: config.machineId, srcOffset: 0, dst: clientGuid, dstOffset: 0, length: clientGuid.length);
     }
 
-    if ( //config.getMaximumVersion() != null &&
-        config.maximumVersion.atLeast(DialectVersion.SMB311)) {
+    if (config.maximumVersion.atLeast(DialectVersion.SMB311)) {
       Uint8List salt = config.random.nextBytes(32);
       negotiateContexts.add(PreauthIntegrityNegotiateContext(
-          hashAlgos: [PreauthIntegrityNegotiateContext.HASH_ALGO_SHA512],
+        hashAlgos: [PreauthIntegrityNegotiateContext.HASH_ALGO_SHA512],
           salt: salt));
       preauthSalt = salt;
-
-      if (Configuration.isEncryptionEnabled) {
-        negotiateContexts.add(EncryptionNegotiateContext(ciphers: [
-          EncryptionNegotiateContext.CIPHER_AES128_GCM,
-          EncryptionNegotiateContext.CIPHER_AES128_CCM
-        ]));
-      }
     }
   }
 
@@ -97,6 +103,7 @@ class Smb2NegotiateRequest
   @protected
   int writeBytesWireFormat(Uint8List dst, int dstIndex) {
     int start = dstIndex;
+    _checkBufferSize(dst, dstIndex, 36);
     SMBUtil.writeInt2(36, dst, dstIndex);
     SMBUtil.writeInt2(dialects.length, dst, dstIndex + 2);
     dstIndex += 4;
@@ -117,12 +124,13 @@ class Smb2NegotiateRequest
     dstIndex += 16;
 
     // if SMB 3.11 support negotiateContextOffset/negotiateContextCount
-    int negotitateContextOffsetOffset = 0;
+    int negotitateContextOffset = 0;
+    _checkBufferSize(dst, dstIndex, 8);
     if (negotiateContexts.isEmpty) {
       SMBUtil.writeInt8(0, dst, dstIndex);
     } else {
-      negotitateContextOffsetOffset = dstIndex;
-      SMBUtil.writeInt2(negotiateContexts.length, dst, dstIndex + 4);
+      negotitateContextOffset = dstIndex;
+      SMBUtil.writeInt2(0, dst, dstIndex + 4);
       SMBUtil.writeInt2(0, dst, dstIndex + 6);
     }
     dstIndex += 8;
@@ -132,23 +140,40 @@ class Smb2NegotiateRequest
       dstIndex += 2;
     }
 
-    dstIndex += pad8(dstIndex);
+    int padding = pad8(dstIndex);
+    dstIndex += padding;
 
+    // Negotiate Contexts (SMB3.1.1+)
     if (negotiateContexts.isNotEmpty) {
       SMBUtil.writeInt4(
-          dstIndex - getHeaderStart(), dst, negotitateContextOffsetOffset);
+          dstIndex - getHeaderStart(), dst, negotitateContextOffset);
+
       for (NegotiateContextRequest nc in negotiateContexts) {
+        _checkBufferSize(dst, dstIndex, 4);
         SMBUtil.writeInt2(nc.getContextType(), dst, dstIndex);
         int lenOffset = dstIndex + 2;
         dstIndex += 4;
+
+        _checkBufferSize(dst, dstIndex, 4);
         SMBUtil.writeInt4(0, dst, dstIndex);
         dstIndex += 4; // Reserved
+
         int dataLen = ServerMessageBlock2.size8(nc.encode(dst, dstIndex));
+        _checkBufferSize(dst, lenOffset, 2);
         SMBUtil.writeInt2(dataLen, dst, lenOffset);
         dstIndex += dataLen;
       }
+
+      SMBUtil.writeInt2(negotiateContexts.length, dst, negotitateContextOffset + 4);
     }
+
     return dstIndex - start;
+  }
+
+  void _checkBufferSize(Uint8List dst, int dstIndex, int requiredSize) {
+    if (dstIndex + requiredSize > dst.length) {
+      throw SmbException("Buffer overflow: index $dstIndex + $requiredSize exceeds ${dst.length}");
+    }
   }
 
   @override

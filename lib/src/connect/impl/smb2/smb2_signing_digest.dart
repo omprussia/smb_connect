@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
@@ -34,7 +37,7 @@ class Smb2SigningDigest implements SMBSigningDigest {
       case Smb2Constants.SMB2_DIALECT_0311:
         if (preauthIntegrityHash == null) {
           throw SmbIllegalArgumentException(
-              "Missing preauthIntegrityHash for SMB 3.1");
+              "Missing preauthIntegrityHash for SMB 3.1.1");
         }
         signingKey = Smb3KeyDerivation.deriveSigningKey(
             dialect, sessionKey, preauthIntegrityHash);
@@ -76,8 +79,8 @@ class Smb2SigningDigest implements SMBSigningDigest {
   }
 
   @override
-  bool verify(Uint8List data, int offset, int length, int extraPad,
-      CommonServerMessageBlock msg) {
+  bool verify(Uint8List data, int offset, int length, int extraPad, CommonServerMessageBlock msg,
+      {Uint8List? preauthHash}) {
     _digest.reset();
 
     int flags = SMBUtil.readInt4(data, offset + 16);
@@ -94,25 +97,13 @@ class Smb2SigningDigest implements SMBSigningDigest {
         dstOffset: 0,
         length: SIGNATURE_LENGTH);
 
-    int index = offset + SIGNATURE_OFFSET;
-    for (int i = 0; i < SIGNATURE_LENGTH; i++) {
-      data[index + i] = 0;
-    }
+    _digest.update(data, offset, SIGNATURE_OFFSET);
+    _digest.update(Uint8List(SIGNATURE_LENGTH), 0, SIGNATURE_LENGTH);
+    _digest.update(data, offset + Smb2Constants.SMB2_HEADER_LENGTH, length - Smb2Constants.SMB2_HEADER_LENGTH);
 
-    _digest.update(data, offset, length);
-
-    Uint8List cmp = Uint8List(SIGNATURE_LENGTH);
     Uint8List sig2 = Uint8List(_digest.macSize);
     _digest.doFinal(sig2, 0);
-    byteArrayCopy(
-        src: sig2,
-        srcOffset: 0,
-        dst: cmp,
-        dstOffset: 0,
-        length: SIGNATURE_LENGTH);
-    if (!isEqualMessageDigest(sig, cmp)) {
-      return true;
-    }
-    return false;
+
+    return isEqualMessageDigest(sig, sig2);
   }
 }

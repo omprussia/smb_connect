@@ -1,5 +1,7 @@
-import 'dart:typed_data';
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
 
+import 'dart:typed_data';
 import 'package:smb_connect/src/configuration.dart';
 import 'package:smb_connect/src/connect/impl/smb2/nego/smb2_negotiate_response.dart';
 import 'package:smb_connect/src/connect/impl/smb2/session/smb2_logoff_request.dart';
@@ -7,11 +9,13 @@ import 'package:smb_connect/src/connect/impl/smb2/session/smb2_session_setup_req
 import 'package:smb_connect/src/connect/impl/smb2/session/smb2_session_setup_response.dart';
 import 'package:smb_connect/src/connect/impl/smb2/smb2_constants.dart';
 import 'package:smb_connect/src/connect/impl/smb2/smb2_signing_digest.dart';
+import 'package:smb_connect/src/connect/impl/smb2/smb3_key_derivation.dart';
 import 'package:smb_connect/src/connect/smb_session.dart';
 import 'package:smb_connect/src/dialect_version.dart';
 import 'package:smb_connect/src/exceptions.dart';
 import 'package:smb_connect/src/smb/request_param.dart';
 import 'package:smb_connect/src/smb/ssp_context.dart';
+import 'package:smb_connect/src/utils/encdec.dart';
 import 'package:smb_connect/src/utils/extensions.dart';
 
 class Smb2Session extends SmbSession {
@@ -34,14 +38,21 @@ class Smb2Session extends SmbSession {
       return false;
     }
     var negoResp = transport.getNegotiatedResponse()! as Smb2NegotiateResponse;
+    DialectVersion? dialectVersion = negoResp.getSelectedDialect();
+
+    bool serverSupportsEncryption = negoResp.supportsEncryption;
+    if (!serverSupportsEncryption) print("No encryption!!");
 
     var token = negoResp.securityBuffer;
-    int securityMode = ((negoResp.securityMode &
-                    Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED) !=
-                0) ||
-            transport.isSigningEnforced()
-        ? Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED
-        : Smb2Constants.SMB2_NEGOTIATE_SIGNING_ENABLED;
+    int securityMode;
+    if (config.requireEncryption && serverSupportsEncryption) {
+      securityMode = Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED | Smb2Constants.SMB2_NEGOTIATE_SIGNING_ENABLED;
+    } else {
+      securityMode = ((negoResp.securityMode & Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED) != 0) ||
+              transport.isSigningEnforced()
+          ? Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED
+          : Smb2Constants.SMB2_NEGOTIATE_SIGNING_ENABLED;
+    }
     bool anonymous = credentials.isAnonymous();
 
     String? tdomain;
@@ -57,6 +68,23 @@ class Smb2Session extends SmbSession {
     Smb2SessionSetupResponse response1 = await transport
         .sendrecv(request1, params: {RequestParam.RETAIN_PAYLOAD});
     // sessId = response.getSessionId();
+
+    Uint8List sessionSetupBuffer = transport.getBufferCache().getBuffer();
+    int size = 0;
+    if (dialectVersion == DialectVersion.SMB311) {
+      size = request1.encode(sessionSetupBuffer, 0);
+
+      transport.updatePreauthHash(sessionSetupBuffer, size);
+
+      Uint8List? respPayload = response1.rawPayload;
+
+      if (respPayload == null) {
+        throw SmbAuthException("Missing data: raw payload for response");
+      }
+
+      transport.updatePreauthHash(respPayload, respPayload.length);
+    }
+
     if (config.debugPrint) {
       print("SessionId: ${response1.sessionId}");
     }
@@ -78,16 +106,23 @@ class Smb2Session extends SmbSession {
     // request2.setRetainPayload();
     Smb2SessionSetupResponse response2 = await transport
         .sendrecv(request2, params: {RequestParam.RETAIN_PAYLOAD});
+
     token = response2.blob;
     if (config.debugPrint) {
       print("Smb session token2: ${token?.toHexString()}");
     }
     if (token == null) {
       final s = SmbException.getMessageByCode(response2.status);
+      transport.getBufferCache().releaseBuffer(sessionSetupBuffer);
       throw SmbAuthException(s);
       // print(object)
       // throw SmbException("Signing enabled but no session key available");
       // return false;
+    }
+
+    if (dialectVersion == DialectVersion.SMB311) {
+      size = request2.encode(sessionSetupBuffer, 0);
+      transport.updatePreauthHash(sessionSetupBuffer, size);
     }
 
     token = createToken(ctx, token);
@@ -97,39 +132,98 @@ class Smb2Session extends SmbSession {
 
     if (token == null && ctx.isEstablished()) {
       sessionId = response2.getSessionId();
+      transport.sessionId = sessionId;
+
       Uint8List? signingKey = sessionKey = ctx.getSigningKey();
       if (config.debugPrint) {
         print(
             "Context is established SessionId=$sessionId (${sessionId.toRadixString(16)}), SessionKey=${sessionKey?.toHexString()}");
       }
+
       bool signed = response2.isSigned();
       if (!anonymous && (isSignatureSetupRequired() || signed)) {
         if (signingKey != null) {
-          Smb2SigningDigest dgst = Smb2SigningDigest(
-              sessionKey!, negoResp.dialectRevision, preauthIntegrityHash);
+          if (config.requireEncryption && dialectVersion != null && dialectVersion.atLeast(DialectVersion.SMB300)) {
+            if (!serverSupportsEncryption) {
+              transport.getBufferCache().releaseBuffer(sessionSetupBuffer);
+              throw SmbException("Encryption is mandatory but server does not support it");
+            }
+          }
+
+          Uint8List preauthIntegrityHash = transport.getPreauthIntegrityHash();
+
+          if (dialectVersion != null && dialectVersion.atLeast(DialectVersion.SMB300)) {
+            Uint8List signingKey3 = Uint8List(0);
+            Uint8List encryptionKey = Uint8List(0);
+            Uint8List decryptionKey = Uint8List(0);
+            final dialect = dialectVersion.dialect;
+
+            if (dialectVersion.atLeast(DialectVersion.SMB311)) {
+              signingKey3 = Smb3KeyDerivation.deriveSigningKey(dialect, sessionKey!, preauthIntegrityHash);
+              encryptionKey = Smb3KeyDerivation.deriveEncryptionKey(dialect, sessionKey!, preauthIntegrityHash);
+              decryptionKey = Smb3KeyDerivation.deriveDecryptionKey(dialect, sessionKey!, preauthIntegrityHash);
+            } else {
+              signingKey3 = Smb3KeyDerivation.deriveSigningKey(dialect, sessionKey!, Smb3KeyDerivation.SIGNCONTEXT_300);
+              encryptionKey =
+                  Smb3KeyDerivation.deriveEncryptionKey(dialect, sessionKey!, Smb3KeyDerivation.ENCCONTEXT_300);
+              decryptionKey =
+                  Smb3KeyDerivation.deriveDecryptionKey(dialect, sessionKey!, Smb3KeyDerivation.DECCONTEXT_300);
+            }
+
+            transport.decryptionKey = decryptionKey;
+            transport.encryptionKey = encryptionKey;
+            transport.signingKey = signingKey3;
+            config.isEncrypted = true;
+
+            Uint8List sessionIdHex = Uint8List(8);
+            Encdec.encUint64LE(sessionId, sessionIdHex, 0);
+
+            print(
+              """
+              Decryption:
+              Session id: ${sessionIdHex.toHexString()}
+              Decryption key: ${decryptionKey.toHexString()}
+              Encryption key: ${encryptionKey.toHexString()}
+              Signing key: ${signingKey3.toHexString()}
+              """
+            );
+
+            if (config.debugPrint) {
+              print("Encryption enabled for SMB 3.0+");
+            }
+          } else {
+            config.isEncrypted = false;
+            if (config.debugPrint) {
+              print("Encryption disabled (server didn't enable it or not SMB 3.0+)");
+            }
+          }
+
+          Smb2SigningDigest dgst = Smb2SigningDigest(sessionKey!, negoResp.dialectRevision, preauthIntegrityHash);
           // verify the server signature here, this is not done automatically as we don't set the
           // request digest
           // Ignore a missing signature for SMB < 3.0, as
           // - the specification does not clearly require that (it does for SMB3+)
           // - there seem to be server implementations (known: EMC Isilon) that do not sign the final
           // response
-          if (negoResp.getSelectedDialect()?.atLeast(DialectVersion.SMB300) ==
-                  true ||
-              response2.isSigned()) {
+          if (dialectVersion?.atLeast(DialectVersion.SMB300) == true) {
             response2.setDigest(dgst);
             Uint8List? payload = response2.getRawPayload();
             if (payload == null ||
-                !response2.verifySignature(payload, 0, payload.length)) {
+                !response2.verifySignature(payload, 0, payload.length, preauthHash: preauthIntegrityHash)) {
+              transport.getBufferCache().releaseBuffer(sessionSetupBuffer);
               throw SmbException("Signature validation failed");
             }
           }
           setDigest(dgst);
         } else if (Configuration.isSigningEnabled) {
+          transport.getBufferCache().releaseBuffer(sessionSetupBuffer);
           throw SmbException("Signing enabled but no session key available");
         }
       }
+      transport.getBufferCache().releaseBuffer(sessionSetupBuffer);
       return true;
     }
+    transport.getBufferCache().releaseBuffer(sessionSetupBuffer);
     return false;
   }
 

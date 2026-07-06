@@ -1,9 +1,14 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:smb_connect/src/connect/impl/smb2/io/smb2_read_response.dart';
 import 'package:mutex/mutex.dart';
+import 'package:pointycastle/export.dart';
 import 'package:smb_connect/src/buffer_cache.dart';
 import 'package:smb_connect/src/configuration.dart';
 import 'package:smb_connect/src/connect/common/common_server_message_block.dart';
@@ -19,6 +24,7 @@ import 'package:smb_connect/src/connect/impl/smb1/com/smb_com_read_and_x_respons
 import 'package:smb_connect/src/connect/impl/smb1/smb_com_constants.dart';
 import 'package:smb_connect/src/connect/impl/smb1/trans/smb_com_transaction.dart';
 import 'package:smb_connect/src/connect/impl/smb1/trans/smb_com_transaction_response.dart';
+import 'package:smb_connect/src/connect/impl/smb2/nego/encryption_negotiate_context.dart';
 import 'package:smb_connect/src/connect/impl/smb2/nego/smb2_negotiate_request.dart';
 import 'package:smb_connect/src/connect/impl/smb2/nego/smb2_negotiate_response.dart';
 import 'package:smb_connect/src/connect/impl/smb2/server_message_block2_request.dart';
@@ -42,6 +48,16 @@ import 'package:smb_connect/src/utils/socket/socket_writer.dart';
 
 import '../fixes/semaphore.dart';
 
+class PeekKeyResult {
+  final int messageId;
+  final Uint8List? decryptedData;
+
+  PeekKeyResult(
+    this.messageId,
+    this.decryptedData,
+  );
+}
+
 typedef CompleteResponse = ({
   CommonServerMessageBlockResponse response,
   Completer<CommonServerMessageBlockResponse> completer
@@ -51,11 +67,13 @@ typedef OnSmbDisconnect = Function(SmbTransport transport);
 
 class SmbTransport {
   bool _smb2 = false;
+  bool _doPreauth = false;
   final Configuration config;
   OnSmbDisconnect? onDisconnect;
   // final Address _address;
   final String host;
   int _port;
+  bool _isPeeking = false;
 
   final Uint8List _sbuf = Uint8List(1024);
   final _mid = AtomicInteger(0);
@@ -69,16 +87,25 @@ class SmbTransport {
   int _desiredCredits = 512;
   final Semaphore _credits = Semaphore(1, true);
   SmbNegotiationResponse? _negotiated;
-  Uint8List _preauthIntegrityHash = Uint8List(64);
+  MessageDigest _preauthDigest = Crypto.getSHA512();
+  Uint8List _preauthIntegrityHash = Uint8List(Smb2Constants.PREAUTH_HASH_VALUE_LENGTH);
+
+  EncryptionAlgorithm _encryptionAlgorithm = EncryptionAlgorithm.CCM;
 
   final Map<int, CompleteResponse> responses = {};
+
+  Uint8List? encryptionKey;
+  Uint8List? decryptionKey;
+  Uint8List? signingKey;
+  int numberOfAttempts;
+  int sessionId = 0;
 
   SmbTransport(
     this.config,
     this.host, [
     this._port = 0,
-    this._signingEnforced =
-        false, //_signingEnforced = forceSigning || config.isSigningEnforced();
+    this._signingEnforced = false,
+    this.numberOfAttempts = 5,
   ]);
 
   Future close() async {
@@ -88,6 +115,18 @@ class SmbTransport {
     await _inp.close();
     // await _out.close();
     await _socket.close();
+  }
+
+  Future<bool> checkAndReconnect() async {
+    if (_socket == null) {
+      if (config.debugPrint) {
+        print("Socket is closed, attempting to reconnect...");
+      }
+      _negotiated = null;
+      _smb2 = false;
+      return await _connect();
+    }
+    return true;
   }
 
   SmbNegotiationResponse? getNegotiatedResponse() => _negotiated;
@@ -119,19 +158,83 @@ class SmbTransport {
       //         "Signature negotiation enforced $_signingEnforced (server $serverRequireSig) enabled "
       //                 + this.getContext().getConfig().isSigningEnabled() + " (server $serverEnableSig)");
       // }
+      final SmbNegotiationResponse response = resp.response;
+      if (response is Smb2NegotiateResponse) {
+        _processSelectedCipher(response.selectedCipher);
+      }
 
-      // Adjust negotiated values
-      // _tconHostName = _address.getHostName();
-      _negotiated = resp.response;
-      if (resp.response.getSelectedDialect()?.atLeast(DialectVersion.SMB311) ==
-          true) {
-        _updatePreauthHash(resp.requestBuffer!);
-        _updatePreauthHash(resp.responseBuffer!);
+      _negotiated = response;
+
+      if (response.getSelectedDialect()?.atLeast(DialectVersion.SMB311) == true) {
+        _updateDigest(response);
+        Uint8List hashBuf;
+
+        var buf = resp.requestBuffer;
+        if (buf != null) {
+          hashBuf = buf;
+        } else {
+          throw SmbException("Request buffer for preauth is null");
+        }
+
+        _preauthIntegrityHash.fill();
+        updatePreauthHash(hashBuf, hashBuf.length);
+
+        buf = resp.responseBuffer;
+        if (buf != null) {
+          hashBuf = buf;
+        } else {
+          throw SmbException("Response buffer for preauth is null");
+        }
+        updatePreauthHash(hashBuf, hashBuf.length);
       }
       return true;
     } catch (e) {
       print(e);
       return false;
+    }
+  }
+
+  void _updateDigest(SmbNegotiationResponse negotiatedResponse) {
+    if (!_smb2) {
+      throw SmbUnsupportedOperationException();
+    }
+
+    Smb2NegotiateResponse resp = negotiatedResponse as Smb2NegotiateResponse;
+    switch (resp.selectedPreauthHash) {
+      case 1:
+        _preauthDigest = Crypto.getSHA512();
+        break;
+      default:
+        throw SmbUnsupportedOperationException();
+    }
+  }
+
+  void updatePreauthHash(Uint8List buffer, int size) {
+    _preauthIntegrityHash = _calculatePreauthHash(_preauthIntegrityHash, buffer, size);
+  }
+
+  Uint8List _calculatePreauthHash(Uint8List oldHash, Uint8List input, int inputSize) {
+    _preauthDigest.reset();
+    _preauthDigest.update(oldHash, 0, oldHash.length);
+    _preauthDigest.update(input, 0, inputSize);
+    return _preauthDigest.digest();
+  }
+
+  void _processSelectedCipher(int selectedCipher) {
+    switch (selectedCipher) {
+      case EncryptionNegotiateContext.CIPHER_AES128_GCM:
+        if (config.debugPrint) {
+          print("Using GCM");
+        }
+        _encryptionAlgorithm = EncryptionAlgorithm.GCM;
+        break;
+      case EncryptionNegotiateContext.CIPHER_AES128_CCM:
+      default:
+        if (config.debugPrint) {
+          print("Using default CCM");
+        }
+        _encryptionAlgorithm = EncryptionAlgorithm.CCM;
+        break;
     }
   }
 
@@ -147,22 +250,27 @@ class SmbTransport {
     if (responses.isNotEmpty) {
       var key = await _peekKey();
       while (key != null) {
-        var completer = responses.remove(key);
+        final int messageId = key.messageId;
+        var completer = responses.remove(messageId);
         if (completer != null) {
-          await _doRecv(completer.response);
+          await _doRecv(completer.response, key.decryptedData);
           completer.response.setReceived();
           // bool isAsync = completer.response is ServerMessageBlock2 &&
           //     (completer.response as ServerMessageBlock2).async;
+
           if (completer.response.isReceived()) {
             // print("Success complete response $key");
             completer.completer.complete(completer.response);
           } else {
-            responses[key] = completer;
             // print("Recvd async");
+            responses[messageId] = completer;
           }
         } else {
           print("Error complete response $key");
+          print(responses);
         }
+
+        if (key.decryptedData != null) getBufferCache().releaseBuffer(key.decryptedData!);
         key = null;
         if (responses.isNotEmpty && _inp.available() > 0) {
           key = await _peekKey();
@@ -186,7 +294,7 @@ class SmbTransport {
       var socket = await Socket.connect(host, SmbConstants.DEFAULT_PORT,
           timeout: Duration(milliseconds: config.soTimeout));
       _socket = socket;
-      // ignore: unawaited_futures
+       // ignore: unawaited_futures
       socket.done.then((e) {
         if (config.debugPrint) {
           print("Smb socket diconnected from done");
@@ -199,11 +307,6 @@ class SmbTransport {
       _out = SocketWriter(socket, debugPrint: config.debugPrintLowLevel);
     }
 
-    if (isSMB2()) {
-      //  || config.isUseSMB2OnlyNegotiation()
-      return await _negotiate2(null);
-    }
-
     SmbComNegotiate comNeg = SmbComNegotiate(config, _signingEnforced);
     await _negotiateWrite(comNeg, true);
     await _negotiatePeek();
@@ -211,7 +314,7 @@ class SmbTransport {
     SmbNegotiationResponse? resp;
 
     if (!isSMB2()) {
-      if (config.minimumVersion.isSMB2()) {
+      if (config.minimumVersion.isSMB2) {
         throw SmbConnectException("Server does not support SMB2");
       }
       resp = SmbComNegotiateResponse(config);
@@ -358,35 +461,26 @@ class SmbTransport {
           max(1, _desiredCredits - _credits.availablePermits()));
 
       int reqLen = await _negotiateWrite(smb2neg, first != null);
-      bool doPreauth = config.maximumVersion.atLeast(DialectVersion.SMB311);
-      if (doPreauth) {
-        negoReqBuffer = Uint8List(reqLen);
-        byteArrayCopy(
-            src: _sbuf,
-            srcOffset: 4,
-            dst: negoReqBuffer,
-            dstOffset: 0,
-            length: reqLen);
-      }
 
       await _negotiatePeek();
 
       r = smb2neg.initResponse(config);
       int respLen = r.decode(_sbuf, 4);
       r.setReceived();
-      _sbuf.fill();
 
-      if (doPreauth) {
+      _doPreauth = r.dialectRevision == Smb2Constants.SMB2_DIALECT_0311;
+      if (_doPreauth) {
+        negoReqBuffer = Uint8List(reqLen);
+        smb2neg.encode(negoReqBuffer, 0);
         negoRespBuffer = Uint8List(respLen);
         byteArrayCopy(
             src: _sbuf,
-            srcOffset: 4,
+            srcOffset: Smb2Constants.NET_BIOS_HEADER_LENGTH,
             dst: negoRespBuffer,
             dstOffset: 0,
             length: respLen);
-      } else {
-        negoReqBuffer = null;
       }
+      _sbuf.fill();
       return SmbNegotiation(smb2neg, r, negoReqBuffer, negoRespBuffer);
     } finally {
       int grantedCredits = r?.getGrantedCredits() ?? 0;
@@ -407,70 +501,153 @@ class SmbTransport {
     return m;
   }
 
-  Future<int?> _peekKey() async {
-    do {
-      var n = await readn(_inp, _sbuf, 0, 4);
-      if (n < 4) {
-        return null;
+  Future<PeekKeyResult?> _peekKey() async {
+    if (_isPeeking) {
+      if (config.debugPrint) {
+        print('Already peeking, skipping');
       }
-    } while (_sbuf[0] == 0x85);
-
-    /// Dodge NetBIOS keep-alive */
-    /// read smb header */
-    if ((await readn(_inp, _sbuf, 4, SmbConstants.SMB1_HEADER_LENGTH)) <
-        SmbConstants.SMB1_HEADER_LENGTH) {
       return null;
     }
+    _isPeeking = true;
 
-    while (true) {
-      ///
-      /// 01234567
-      /// 00SSFSMB
-      /// 0 - 0's
-      /// S - size of payload
-      /// FSMB - 0xFF SMB magic #
-
-      if (_sbuf[0] == 0x00 &&
-          _sbuf[4] == 0xFE &&
-          _sbuf[5] == Bytes.S_Byte && //'S'
-          _sbuf[6] == Bytes.M_Byte && //'M'
-          _sbuf[7] == Bytes.B_Byte) {
-        //'B'
-        _smb2 = true;
-        // also read the rest of the header
-        int lenDiff =
-            Smb2Constants.SMB2_HEADER_LENGTH - SmbConstants.SMB1_HEADER_LENGTH;
-        if (await readn(
-                _inp, _sbuf, 4 + SmbConstants.SMB1_HEADER_LENGTH, lenDiff) <
-            lenDiff) {
+    try {
+      do {
+        var n = await readn(_inp, _sbuf, 0, Smb2Constants.NET_BIOS_HEADER_LENGTH);
+        if (n < Smb2Constants.NET_BIOS_HEADER_LENGTH) {
           return null;
         }
-        return Encdec.decUint64LE(_sbuf, 28);
-      }
+      } while (_sbuf[0] == 0x85);
 
-      if (_sbuf[0] == 0x00 &&
-          _sbuf[1] == 0x00 &&
-          (_sbuf[4] == 0xFF) &&
-          _sbuf[5] == Bytes.S_Byte && //'S'
-          _sbuf[6] == Bytes.M_Byte && //'M'
-          _sbuf[7] == Bytes.B_Byte) {
-        //'B'
-        break;
-
-        /// all good (SMB) */
-      }
-
-      /// out of phase maybe? */
-      /// inch forward 1 int and try again */
-      for (int i = 0; i < 35; i++) {
-        // log.warn("Possibly out of phase, trying to resync " + Hexdump.toHexString(_sbuf, 0, 16));
-        _sbuf[i] = _sbuf[i + 1];
-      }
-      int b;
-      if ((b = await _inp.readByte()) == -1) {
+      /// Dodge NetBIOS keep-alive */
+      /// read smb header */
+      if ((await readn(_inp, _sbuf, Smb2Constants.NET_BIOS_HEADER_LENGTH, 4)) < 4) {
         return null;
       }
-      _sbuf[35] = b;
+
+      while (true) {
+        // SMB2 Transform Header (0xFD 'SMB')
+        if (_sbuf[0] == 0x00 &&
+            _sbuf[4] == 0xFD &&
+            _sbuf[5] == Bytes.S_Byte &&
+            _sbuf[6] == Bytes.M_Byte &&
+            _sbuf[7] == Bytes.B_Byte) {
+          _smb2 = true;
+
+          int transformHeaderSize = Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH;
+          int lenDiff = transformHeaderSize - 4;
+          if (await readn(_inp, _sbuf, 8, lenDiff) < lenDiff) {
+            return null;
+          }
+
+          Uint8List transformHeader = _sbuf.sublist(Smb2Constants.NET_BIOS_HEADER_LENGTH,
+              Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH + Smb2Constants.NET_BIOS_HEADER_LENGTH);
+
+          int originalMessageSize = Encdec.decUint32LE(transformHeader, 36);
+          if (config.debugPrint){
+            print('Encrypted message size: $originalMessageSize');
+          }
+          if (encryptionKey == null || encryptionKey!.length != 16) {
+            print("No valid encryption key available for SMB3 decryption");
+            return null;
+          }
+
+          Uint8List encryptedData = getBufferCache().getBuffer();
+          if (await readn(_inp, encryptedData, 0, originalMessageSize) < originalMessageSize) {
+            getBufferCache().releaseBuffer(encryptedData);
+            return null;
+          }
+
+          Uint8List decryptedData;
+
+          try {
+            decryptedData = decryptPackage(
+              transformHeader,
+              encryptedData,
+              decryptionKey!,
+            );
+          } catch (e) {
+            if (config.debugPrint) {
+              print("Failed to decrypt packet: ${e.toString()}");
+            }
+            getBufferCache().releaseBuffer(encryptedData);
+            return null;
+          } finally {
+            getBufferCache().releaseBuffer(encryptedData);
+          }
+
+          final midHex = decryptedData.sublist(24, 32);
+          final mid = Encdec.decUint64LE(midHex, 0);
+
+          // NetBIOS Header
+          _sbuf[0] = 0x00;
+          Encdec.encUint16BE(originalMessageSize, _sbuf, 2);
+
+          byteArrayCopy(
+              src: decryptedData,
+              srcOffset: 0,
+              dst: _sbuf,
+              dstOffset: Smb2Constants.NET_BIOS_HEADER_LENGTH,
+              length: Smb2Constants.SMB2_HEADER_LENGTH);
+
+          return PeekKeyResult(mid, decryptedData);
+        }
+        // SMB2 (0xFE 'SMB')
+        else if (_sbuf[0] == 0x00 &&
+            _sbuf[4] == 0xFE &&
+            _sbuf[5] == Bytes.S_Byte &&
+            _sbuf[6] == Bytes.M_Byte &&
+            _sbuf[7] == Bytes.B_Byte) {
+          _smb2 = true;
+
+          int lenDiff = Smb2Constants.SMB2_HEADER_LENGTH - Smb2Constants.NET_BIOS_HEADER_LENGTH;
+          if (await readn(_inp, _sbuf, 8, lenDiff) < lenDiff) {
+            return null;
+          }
+
+          return PeekKeyResult(Encdec.decUint64LE(_sbuf, 28), null);
+        }
+        // SMB1 (0xFF 'SMB')
+        else if (_sbuf[0] == 0x00 &&
+            _sbuf[1] == 0x00 &&
+            _sbuf[4] == 0xFF &&
+            _sbuf[5] == Bytes.S_Byte &&
+            _sbuf[6] == Bytes.M_Byte &&
+            _sbuf[7] == Bytes.B_Byte) {
+          int lenDiff = SmbConstants.SMB1_HEADER_LENGTH - 4;
+          if (await readn(_inp, _sbuf, 8, lenDiff) < lenDiff) {
+            return null;
+          }
+
+          return PeekKeyResult(Encdec.decUint16LE(_sbuf, 34) & 0xFFFF, null);
+        }
+
+        for (int i = 0; i < 7; i++) {
+          _sbuf[i] = _sbuf[i + 1];
+        }
+        int b;
+        if ((b = await _inp.readByte()) == -1) {
+          return null;
+        }
+        _sbuf[7] = b;
+      }
+    } catch (e) {
+      if (config.debugPrint) {
+        print('Error in peekKey ${e.toString()}');
+      }
+      return null;
+    } finally {
+      _isPeeking = false;
+    }
+  }
+
+  Uint8List decryptPackage(
+    Uint8List transformHeader,
+    Uint8List encryptedData,
+    Uint8List decryptionKey,
+  ) {
+    if (transformHeader.length < Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH) {
+      throw SmbException(
+          "Invalid Transform Header size: expected ${Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH} bytes, got ${transformHeader.length} bytes");
     }
 
     ///
@@ -478,51 +655,75 @@ class SmbTransport {
     /// calls doRecv() after and no one else but the transport thread
     /// should call doRecv(). Therefore it is ok to expect that the data
     /// in sbuf will be preserved for copying into BUF in doRecv().
+    // 0x424D53FD
+    int protocolId = Encdec.decUint32LE(transformHeader, 0);
 
-    return Encdec.decUint16LE(_sbuf, 34) & 0xFFFF;
+    Uint8List signature = transformHeader.sublist(4, 20);
+
+    Uint8List nonce = transformHeader.sublist(20, 36);
+
+    int originalMessageSize = Encdec.decUint32LE(transformHeader, 36);
+
+    Uint8List associatedData = transformHeader.sublist(20, Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH);
+
+    if (protocolId != Smb2Constants.SMB2_TRANSFORM_HEADER_PROTOCOL_ID) {
+      throw SmbException("Invalid ProtocolId in Transform Header: 0x${protocolId.toRadixString(16)}");
+    }
+
+    final int realNonceLength = _encryptionAlgorithm.nonceLength;
+    Uint8List realNonce = nonce.sublist(0, realNonceLength);
+    for (int i = realNonceLength; i < 16; i++) {
+      if (nonce[i] != 0) {
+        if (config.debugPrint) {
+          print("Warning: Nonce has non-zero reserved bytes at position $i");
+        }
+        nonce[i] = 0;
+      }
+    }
+
+    final params = AEADParameters(
+      KeyParameter(decryptionKey),
+      128,
+      realNonce,
+      associatedData,
+    );
+
+    final AEADBlockCipher cipher;
+
+    switch (_encryptionAlgorithm) {
+      case EncryptionAlgorithm.CCM:
+        cipher = CCMBlockCipher(AESEngine())..init(false, params);
+      case EncryptionAlgorithm.GCM:
+        cipher = GCMBlockCipher(AESEngine())..init(false, params);
+    }
+
+    Uint8List toDecrypt = Uint8List.fromList(encryptedData.sublist(0, originalMessageSize) + signature);
+    Uint8List decrypted = cipher.process(toDecrypt);
+    int decryptedLength = decrypted.length;
+
+    if (config.debugPrint) {
+      print("Decrypted data (first 32 bytes): ${decrypted.sublist(3, min(36, decryptedLength)).toHexString()}");
+      print("Decrypted data length: $decryptedLength (expected: $originalMessageSize)");
+    }
+
+    if (decryptedLength != originalMessageSize) {
+      throw SmbException(
+          "Decrypted data size ($decryptedLength) doesn't match OriginalMessageSize ($originalMessageSize)");
+    }
+
+    return decrypted;
   }
 
   int _getRequestSecurityMode(Smb2NegotiateResponse? first) {
     int securityMode = Smb2Constants.SMB2_NEGOTIATE_SIGNING_ENABLED;
     if (_signingEnforced || (first != null && first.isSigningRequired())) {
-      securityMode = Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED |
-          Smb2Constants.SMB2_NEGOTIATE_SIGNING_ENABLED;
+      securityMode = Smb2Constants.SMB2_NEGOTIATE_SIGNING_REQUIRED | Smb2Constants.SMB2_NEGOTIATE_SIGNING_ENABLED;
     }
 
     return securityMode;
   }
 
-  void _updatePreauthHash(Uint8List input) {
-    _preauthIntegrityHash =
-        calculatePreauthHash(input, 0, input.length, _preauthIntegrityHash);
-  }
-
-  Uint8List calculatePreauthHash(
-      Uint8List input, int off, int len, Uint8List? oldHash) {
-    if (!_smb2 || _negotiated == null) {
-      throw SmbUnsupportedOperationException();
-    }
-
-    Smb2NegotiateResponse resp = _negotiated as Smb2NegotiateResponse;
-    if (resp.getSelectedDialect()?.atLeast(DialectVersion.SMB311) != true) {
-      throw SmbUnsupportedOperationException();
-    }
-
-    MessageDigest dgst;
-    switch (resp.selectedPreauthHash) {
-      case 1:
-        dgst = Crypto.getSHA512();
-        break;
-      default:
-        throw SmbUnsupportedOperationException();
-    }
-
-    if (oldHash != null) {
-      dgst.updateBuff(oldHash);
-    }
-    dgst.update(input, off, len);
-    return dgst.digest();
-  }
+  Uint8List getPreauthIntegrityHash() => _preauthIntegrityHash;
 
   BufferCache getBufferCache() {
     return BufferCacheImpl(config.maximumBufferSize); // getBufferCacheSize());
@@ -533,7 +734,7 @@ class SmbTransport {
     try {
       var resp = response ?? request.getResponse() as T;
       await doSend(request);
-      // await _doRecv(resp);
+       // await _doRecv(resp);
       return resp;
     } catch (e) {
       return null;
@@ -585,7 +786,7 @@ class SmbTransport {
         ///
         bool hasMore;
         do {
-          // doSend0(req);
+          // doSend0(req)
           await doSend(req, params);
           hasMore = req.hasMoreElements();
           if (hasMore) {
@@ -624,7 +825,9 @@ class SmbTransport {
     CommonServerMessageBlockResponse? response,
     Set<RequestParam>? params,
   }) async {
+    int attempts = (params?.contains(RequestParam.NO_RETRY) == true) ? 1 : numberOfAttempts;
     await sendrecvMutex.acquire();
+    CommonServerMessageBlockResponse? resp;
     try {
       if (response == null) {
         if (request is request2.Request) {
@@ -638,7 +841,7 @@ class SmbTransport {
       response.reset();
       _negotiated?.setupRequest(request);
 
-      for (var i = 0; i < 5; i++) {
+      for (var i = 0; i < attempts; i++) {
         await doSend(request, params);
 
         if (params?.contains(RequestParam.RETAIN_PAYLOAD) == true) {
@@ -646,9 +849,12 @@ class SmbTransport {
         }
 
         try {
-          var resp = await waitResponse(request.getMid(), response);
+          final id = request.getMid();
+          if (id == 30 && config.debugPrint) print(response);
+          resp = await waitResponse(request.getMid(), response);
           if (config.debugPrint) {
-            print("Recv $resp");
+            print("Recv $id $request");
+            print("Resp $id ${resp as T}");
           }
           return resp as T;
         } on TimeoutException catch (_) {
@@ -657,13 +863,106 @@ class SmbTransport {
           }
         }
       }
-      throw SmbException("SmbTransport cant send request: $request");
+      if (resp == null) {
+        throw SmbException("SmbTransport cant send request: $request");
+      }
+      if (resp.isError()) {
+        throw SmbException("SmbTransport request error: $request");
+      }
+      return resp as T;
     } finally {
       sendrecvMutex.release();
     }
   }
 
   AtomicInteger nextMessageId = AtomicInteger(2);
+
+  Uint8List generateTransformHeader(
+      Uint8List signature, Uint8List nonce, int messageSize, int flags, Uint8List sessionId) {
+    Uint8List buffer = Uint8List(Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH);
+
+    // Write ProtocolId (4 bytes)
+    Encdec.encUint32LE(Smb2Constants.SMB2_TRANSFORM_HEADER_PROTOCOL_ID, buffer, 0);
+
+    // Write Signature (16 bytes)
+    byteArrayCopy(src: signature, srcOffset: 0, dst: buffer, dstOffset: 4, length: 16);
+
+    // Write Nonce (16 bytes)
+    byteArrayCopy(src: nonce, srcOffset: 0, dst: buffer, dstOffset: 20, length: 16);
+
+    // Write Message Size (4 bytes)
+    Encdec.encUint32LE(messageSize, buffer, 36);
+
+    // Write Reserved (2 bytes)
+    Encdec.encUint32LE(0, buffer, 40);
+
+    // Write Flags (2 bytes)
+    Encdec.encUint32LE(flags, buffer, 42);
+
+    // Write Session Id (8 bytes)
+    byteArrayCopy(src: sessionId, srcOffset: 0, dst: buffer, dstOffset: 44, length: 8);
+
+    return buffer;
+  }
+
+  Map<String, Uint8List> encryptData(Uint8List data, Uint8List nonce,
+      Uint8List key, Uint8List associatedData) {
+    if (config.debugPrint) {
+      print(
+        """
+        Data to encrypt (first 32 bytes): ${data.sublist(0, min(32, data.length)).toHexString()}
+        Associated Data: ${associatedData.toHexString()}
+        Associated Data length: ${associatedData.length}
+        Nonce: ${nonce.toHexString()}
+        Key: ${key.toHexString()}
+        """);
+    }
+
+    final params = AEADParameters(
+      KeyParameter(key),
+      128,
+      nonce,
+      associatedData,
+    );
+
+    final AEADBlockCipher cipher;
+
+    switch (_encryptionAlgorithm) {
+      case EncryptionAlgorithm.CCM:
+        cipher = CCMBlockCipher(AESEngine())..init(true, params);
+      case EncryptionAlgorithm.GCM:
+        cipher = GCMBlockCipher(AESEngine())..init(true, params);
+    }
+
+    Uint8List output = cipher.process(data);
+    int expectedEncrDataLength = data.length + 16;
+    int actualLength = output.length;
+
+    if (expectedEncrDataLength != actualLength) {
+      throw SmbException("Wrong encrypted data size! Expected: $expectedEncrDataLength, actual: $actualLength");
+    }
+
+    Uint8List encryptedData = output.sublist(0, data.length);
+    Uint8List signature = output.sublist(data.length, actualLength);
+
+    return {
+      'encryptedData': encryptedData,
+      'signature': signature,
+    };
+  }
+
+  Uint8List generateNonce() {
+    Uint8List nonce = Uint8List(16);
+    int nonceLength = _encryptionAlgorithm.nonceLength;
+
+    for (int i = 0; i < nonceLength; i++) {
+      nonce[i] = Random().nextInt(256);
+    }
+    for (int i = nonceLength; i < 16; i++) {
+      nonce[i] = 0;
+    }
+    return nonce;
+  }
 
   @protected
   Future<void> doSend(CommonServerMessageBlockRequest request,
@@ -673,7 +972,8 @@ class SmbTransport {
       if (chain.getMid() == 0) {
         chain.setMid(nextMessageId.getAndIncrement());
       }
-      chain = chain.getNext();
+      var nextChain = chain.getNext();
+      chain = nextChain;
     }
 
     int reqCredits = 1;
@@ -685,28 +985,134 @@ class SmbTransport {
     if (config.debugPrint) {
       print("Send $request");
     }
+
+    final command = request.getCommand();
+
+    config.isEncrypted =(_negotiated?.getSelectedDialect()?.atLeast(DialectVersion.SMB300) == true);
+    if (command != Smb2Constants.SMB2_SESSION_SETUP && command != Smb2Constants.SMB2_NEGOTIATE && config.isEncrypted) {
+      Uint8List tempBuffer = getBufferCache().getBuffer();
+      try {
+        CommonServerMessageBlock smb = request as CommonServerMessageBlock;
+        int n = smb.encode(tempBuffer, 4);
+        Uint8List payload = tempBuffer.sublist(4, 4 + n);
+        int originalMessageSize = payload.length;
+
+        Uint8List nonce = generateNonce();
+
+        Uint8List transformHeader = Uint8List(Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH);
+        writeTransformHeaderWireFormat(transformHeader, 0, nonce, originalMessageSize, sessionId);
+
+        Uint8List associatedData = transformHeader.sublist(20, Smb2Constants.SMB2_TRANSFORM_HEADER_LENGTH);
+
+        Map<String, Uint8List> encryptionResult =
+            encryptData(payload, nonce.sublist(0, _encryptionAlgorithm.nonceLength), encryptionKey!,associatedData);
+        Uint8List encryptedData = encryptionResult['encryptedData']!;
+        Uint8List signature = encryptionResult['signature']!;
+
+        for (int i = 0; i < 16; i++) {
+          transformHeader[4 + i] = signature[i];
+        }
+        int totalSize = transformHeader.length + encryptedData.length;
+        Uint8List buffer = Uint8List(4 + totalSize);
+
+        // NetBIOS Session Service Header
+        buffer[0] = 0x00;
+        buffer[1] = ((totalSize >> 16) & 0xFF).toInt();
+        buffer[2] = ((totalSize >> 8) & 0xFF).toInt();
+        buffer[3] = (totalSize & 0xFF).toInt();
+
+        // Transform Header
+        for (int i = 0; i < transformHeader.length; i++) {
+          buffer[4 + i] = transformHeader[i];
+        }
+
+        // Encrypted data
+        for (int i = 0; i < encryptedData.length; i++) {
+          buffer[4 + transformHeader.length + i] = encryptedData[i];
+        }
+
+        // Sending data
+        _out.write(buffer, 0, buffer.length);
+        await _out.flush();
+        return;
+      } catch (e) {
+        _sendUnencrypted(request);
+      } finally {
+        getBufferCache().releaseBuffer(tempBuffer);
+      }
+    } else {
+      try {
+        _sendUnencrypted(request);
+      } catch (e) {
+        rethrow;
+      }
+    }
+    return;
+  }
+
+  void _sendUnencrypted(
+    CommonServerMessageBlockRequest request,
+  ) async {
+    config.isEncrypted = false;
+    // Sending without encryption
     CommonServerMessageBlock smb = request as CommonServerMessageBlock;
     Uint8List buffer = getBufferCache().getBuffer();
     try {
-      // synchronize around encode and write so that the ordering for
-      // SMB1 signing can be maintained
       int n = smb.encode(buffer, 4);
-      Encdec.encUint32BE(
-          n & 0xFFFF, buffer, 0); /* 4 byte session message header */
-      //
-      // For some reason this can sometimes get broken up into another
-      // "NBSS Continuation Message" frame according to WireShark
-      _out.write(buffer, 0, 4 + n);
-      await _out.flush();
+      Encdec.encUint32BE(n & 0xFFFF, buffer, 0);
+
+      try {
+        _out.write(buffer, 0, 4 + n);
+        await _out.flush();
+      } on StateError catch (e) {
+        if (e.message.contains('closed') == true) {
+          throw SmbException("Cannot send message: socket is closed");
+        }
+        rethrow;
+      }
     } finally {
       getBufferCache().releaseBuffer(buffer);
     }
-    // if ( !request.isResponseAsync() ) {
-    //   _credits.release(grantedCredits);
-    // }
   }
 
-  Duration waitResponseTimeout = Duration(seconds: 3);
+  int writeTransformHeaderWireFormat(
+      Uint8List dst, int dstIndex, Uint8List nonce, int originalMessageSize, int sessionId) {
+    int start = dstIndex;
+
+    // ProtocolId: 0x424D53FD ("BSMF" + 0xFD)
+    Encdec.encUint32LE(
+        Smb2Constants.SMB2_TRANSFORM_HEADER_PROTOCOL_ID, dst, dstIndex);
+    dstIndex += 4;
+
+    // Signature (16 bytes)
+    dstIndex += 16;
+
+    // Nonce (16 bytes)
+    for (int i = 0; i < nonce.length; i++) {
+      dst[dstIndex + i] = nonce[i];
+    }
+    dstIndex += 16;
+
+    // OriginalMessageSize (4 bytes)
+    Encdec.encUint32LE(originalMessageSize, dst, dstIndex);
+    dstIndex += 4;
+
+    // Reserved (2 bytes)
+    Encdec.encUint16LE(0, dst, dstIndex);
+    dstIndex += 2;
+
+    // Flags/EncryptionAlgorithm (2 bytes)
+    Encdec.encUint16LE(
+        Smb2Constants.SMB2_FLAGS_TRANSFORM_ENCRYPTED, dst, dstIndex);
+    dstIndex += 2;
+
+    // SessionId (8 bytes)
+    Encdec.encUint64LE(sessionId, dst, dstIndex);
+
+    return dstIndex - start;
+  }
+
+  Duration waitResponseTimeout = Duration(seconds: 60);
 
   Future<CommonServerMessageBlockResponse> waitResponse(
     int key,
@@ -714,102 +1120,182 @@ class SmbTransport {
   ) async {
     Completer<CommonServerMessageBlockResponse> completer = Completer();
     responses[key] = (response: response, completer: completer);
-    return completer.future.timeout(waitResponseTimeout);
+
+    try {
+      final result = await completer.future.timeout(
+        waitResponseTimeout,
+        onTimeout: () {
+          responses.remove(key);
+          throw TimeoutException(
+              "Response timeout for key $key after 60 seconds");
+        },
+      );
+
+      if (response.getCommand() == Smb2Constants.SMB2_READ) {
+        int status = response.getErrorCode();
+        if (status != NtStatus.NT_STATUS_OK &&
+            status != NtStatus.NT_STATUS_END_OF_FILE) {
+          if (config.debugPrint) {
+            print("READ response with error status: 0x${status.toRadixString(16)}");
+          }
+        }
+      }
+
+      return result;
+    } catch (e) {
+      responses.remove(key);
+      rethrow;
+    }
   }
 
   @protected
-  Future<void> _doRecv(Response response) async {
+  Future<void> _doRecv(Response response, Uint8List? decryptedData) async {
     CommonServerMessageBlock resp = response as CommonServerMessageBlock;
     _negotiated!.setupResponse(response);
     if (isSMB2()) {
-      await _doRecvSMB2(resp);
+      await _doRecvSMB2(resp, decryptedData);
     } else {
       await _doRecvSMB1(resp);
     }
   }
 
-  Future<void> _doRecvSMB2(CommonServerMessageBlock response) async {
-    int size =
-        (Encdec.decUint16BE(_sbuf, 2) & 0xFFFF) | (_sbuf[1] & 0xFF) << 16;
-    if (size < (Smb2Constants.SMB2_HEADER_LENGTH + 1)) {
-      throw SmbIOException("Invalid payload size: $size");
+  Future<int> _readAndValidateHeader() async {
+    int fullMsgSize = (Encdec.decUint16BE(_sbuf, 2) & 0xFFFF) | (_sbuf[1] & 0xFF) << 16;
+
+    if (fullMsgSize < (Smb2Constants.SMB2_HEADER_LENGTH + 1)) {
+      throw SmbIOException("Invalid payload size: $fullMsgSize");
     }
 
     if (_sbuf[0] != 0x00 ||
-            _sbuf[4] != 0xFE ||
-            _sbuf[5] != Bytes.S_Byte || // 'S' ||
-            _sbuf[6] != Bytes.M_Byte || // 'M' ||
-            _sbuf[7] != Bytes.B_Byte //'B'
-        ) {
-      throw SmbIOException("Houston we have a synchronization problem");
+        _sbuf[4] != 0xFE ||
+        _sbuf[5] != Bytes.S_Byte ||
+        _sbuf[6] != Bytes.M_Byte ||
+        _sbuf[7] != Bytes.B_Byte) {
+      throw SmbIOException("Synchronization problem");
     }
 
-    int nextCommand = Encdec.decUint32LE(_sbuf, 4 + 20);
-    int maximumBufferSize = config.maximumBufferSize;
-    int msgSize = nextCommand != 0 ? nextCommand : size;
-    if (msgSize > maximumBufferSize) {
-      throw SmbIOException(
-          "Message size $msgSize exceeds maxiumum buffer size $maximumBufferSize");
-    }
+    return fullMsgSize;
+  }
 
-    ServerMessageBlock2Response? cur = response as ServerMessageBlock2Response;
-    Uint8List buffer = getBufferCache().getBuffer();
+  Future<void> _doRecvSMB2(CommonServerMessageBlock response, Uint8List? decryptedData) async {
     try {
-      int rl = nextCommand != 0 ? nextCommand : size;
+      int fullMsgSize = await _readAndValidateHeader();
 
-      // read and decode first
-      byteArrayCopy(
-          src: _sbuf,
-          srcOffset: 4,
-          dst: buffer,
-          dstOffset: 0,
-          length: Smb2Constants.SMB2_HEADER_LENGTH);
-      await readn(_inp, buffer, Smb2Constants.SMB2_HEADER_LENGTH,
-          rl - Smb2Constants.SMB2_HEADER_LENGTH);
+      int nextCommandMsgSize = Encdec.decUint32LE(_sbuf, 4 + 20);
+      int msgSize = nextCommandMsgSize != 0 ? nextCommandMsgSize : fullMsgSize;
+      int maximumBufferSize = config.maximumBufferSize;
 
-      cur.setReadSize(rl);
-      int len = cur.decode(buffer, 0);
-
-      if (len > rl) {
-        throw SmbIOException("WHAT? ( read $rl decoded $len ): $cur");
-      } else if (nextCommand != 0 && len > nextCommand) {
-        throw SmbIOException("Overlapping commands");
+      if (msgSize > maximumBufferSize) {
+        throw SmbIOException(
+            "Message size $msgSize exceeds maximum buffer size $maximumBufferSize");
       }
-      size -= rl;
 
-      while (size > 0 && nextCommand != 0) {
-        cur = cur?.getNextResponse() as ServerMessageBlock2Response?;
-        if (cur == null) {
-          await _inp.skip(size);
-          break;
+      ServerMessageBlock2Response? curCommandMsg = response as ServerMessageBlock2Response;
+      Uint8List buffer = getBufferCache().getBuffer();
+
+      try {
+        int currentMsgSize = nextCommandMsgSize != 0 ? nextCommandMsgSize : fullMsgSize;
+        int readSize = 0;
+
+        if (decryptedData != null) {
+          if (readSize + currentMsgSize <= decryptedData.length) {
+            byteArrayCopy(
+                src: decryptedData,
+                srcOffset: readSize,
+                dst: buffer,
+                dstOffset: 0,
+                length: currentMsgSize);
+            readSize += currentMsgSize;
+          } else {
+            throw SmbIOException("Decrypted data too short");
+          }
+        } else {
+          byteArrayCopy(
+              src: _sbuf,
+              srcOffset: Smb2Constants.NET_BIOS_HEADER_LENGTH,
+              dst: buffer,
+              dstOffset: 0,
+              length: Smb2Constants.SMB2_HEADER_LENGTH);
+          await readn(_inp, buffer, Smb2Constants.SMB2_HEADER_LENGTH,
+              currentMsgSize - Smb2Constants.SMB2_HEADER_LENGTH);
         }
 
-        // read next header
-        await readn(_inp, buffer, 0, Smb2Constants.SMB2_HEADER_LENGTH);
-        nextCommand = Encdec.decUint32LE(buffer, 20);
+        curCommandMsg.setReadSize(currentMsgSize);
+        int decodedMsgLen = curCommandMsg.decode(buffer, 0);
 
-        if ((nextCommand != 0 && nextCommand > maximumBufferSize) ||
-            (nextCommand == 0 && size > maximumBufferSize)) {
-          throw SmbIOException(
-              "Message size ${nextCommand != 0 ? nextCommand : size} exceeds maxiumum buffer size $maximumBufferSize");
-        }
-
-        rl = nextCommand != 0 ? nextCommand : size;
-
-        cur.setReadSize(rl);
-        await readn(_inp, buffer, Smb2Constants.SMB2_HEADER_LENGTH,
-            rl - Smb2Constants.SMB2_HEADER_LENGTH);
-
-        len = cur.decode(buffer, 0, compound: true);
-        if (len > rl) {
-          throw SmbIOException("WHAT? ( read $rl decoded $len ): $cur");
-        } else if (nextCommand != 0 && len > nextCommand) {
+        if (decodedMsgLen > currentMsgSize) {
+          throw SmbIOException("Decoded size $decodedMsgLen is more than read size $currentMsgSize");
+        } else if (nextCommandMsgSize != 0 &&
+            decodedMsgLen > nextCommandMsgSize) {
           throw SmbIOException("Overlapping commands");
         }
-        size -= rl;
+        fullMsgSize -= currentMsgSize;
+
+        while (fullMsgSize > 0 && nextCommandMsgSize != 0) {
+          curCommandMsg =
+              curCommandMsg?.getNextResponse() as ServerMessageBlock2Response?;
+          if (curCommandMsg == null) {
+            if (decryptedData == null) {
+              await _inp.skip(fullMsgSize);
+            }
+            break;
+          }
+
+          if (decryptedData != null) {
+            byteArrayCopy(
+                src: decryptedData,
+                srcOffset: readSize,
+                dst: buffer,
+                dstOffset: 0,
+                length: Smb2Constants.SMB2_HEADER_LENGTH);
+            readSize += Smb2Constants.SMB2_HEADER_LENGTH;
+          } else {
+            await readn(_inp, buffer, 0, Smb2Constants.SMB2_HEADER_LENGTH);
+          }
+
+          nextCommandMsgSize = Encdec.decUint32LE(buffer, 20);
+
+          if ((nextCommandMsgSize != 0 && nextCommandMsgSize > maximumBufferSize) ||
+              (nextCommandMsgSize == 0 && fullMsgSize > maximumBufferSize)) {
+            throw SmbIOException(
+                "Message size ${nextCommandMsgSize != 0 ? nextCommandMsgSize : fullMsgSize} exceeds maximum buffer size $maximumBufferSize");
+          }
+
+          currentMsgSize = nextCommandMsgSize != 0 ? nextCommandMsgSize : fullMsgSize;
+
+          curCommandMsg.setReadSize(currentMsgSize);
+
+          final int remainingPacketSize = currentMsgSize - Smb2Constants.SMB2_HEADER_LENGTH;
+          if (decryptedData != null) {
+            byteArrayCopy(
+                src: decryptedData,
+                srcOffset: readSize,
+                dst: buffer,
+                dstOffset: Smb2Constants.SMB2_HEADER_LENGTH,
+                length: remainingPacketSize);
+            readSize += remainingPacketSize;
+          } else {
+            await readn(_inp, buffer, Smb2Constants.SMB2_HEADER_LENGTH, remainingPacketSize);
+          }
+
+          decodedMsgLen = curCommandMsg.decode(buffer, 0, compound: true);
+          if (decodedMsgLen > currentMsgSize) {
+            throw SmbIOException("Decoded size $decodedMsgLen is more than read size $currentMsgSize");
+          } else if (nextCommandMsgSize != 0 &&
+              decodedMsgLen > nextCommandMsgSize) {throw SmbIOException("Overlapping commands");
+          }
+          fullMsgSize -= currentMsgSize;
+        }
+      } finally {
+        getBufferCache().releaseBuffer(buffer);
       }
-    } finally {
-      getBufferCache().releaseBuffer(buffer);
+    } catch (e) {
+      if (config.debugPrint) {
+        print("Error in _doRecvSMB2: $e");
+      }
+      if (response.getCommand() != Smb2Constants.SMB2_READ) {
+        rethrow;
+      }
     }
   }
 
@@ -861,7 +1347,7 @@ class SmbTransport {
     }
   }
 
-  // bool _checkStatus(ServerMessageBlock req, ServerMessageBlock resp) {
+   // bool _checkStatus(ServerMessageBlock req, ServerMessageBlock resp) {
   //   bool cont = false;
   //   if (resp.getErrorCode() == 0x30002) {
   //     // if using DOS error codes this indicates a DFS referral
@@ -932,23 +1418,45 @@ class SmbTransport {
   bool isSigningEnforced() => _signingEnforced;
 
   /// Read bytes from the input stream into a buffer
-  static Future<int> readn(
+  Future<int> readn(
       SocketReader inp, Uint8List b, int off, int len) async {
-    int i = 0, n = -5;
+    try {
+      int i = 0, n = -5;
+      int maxRetries = 3;
+      int retryCount = 0;
 
-    if (off + len > b.length) {
-      throw SmbIOException("Buffer too short, bufsize ${b.length} read $len");
-    }
-
-    while (i < len) {
-      n = await inp.read(b, off + i, len - i);
-      if (n <= 0) {
-        break;
+      if (off + len > b.length) {
+        throw SmbIOException("Buffer too short, bufsize ${b.length} read $len");
       }
-      i += n;
-    }
 
-    return i;
+      while (i < len) {
+        try {
+          n = await inp.read(b, off + i, len - i);
+          if (n < 0) {
+            throw SmbIOException("Socket closed while reading");
+          }
+          if (n == 0) {
+            await Future.delayed(Duration(milliseconds: 1));
+            retryCount++;
+            if (retryCount > maxRetries) {
+              throw SmbIOException("No data available after $maxRetries retries");
+            }
+            continue;
+          }
+          i += n;
+          retryCount = 0;
+        } on SocketException catch (e) {
+          throw SmbIOException("Socket error during read: ${e.message}");
+        }
+      }
+
+      return i;
+    } catch (e) {
+      if (config.debugPrint) {
+        print("Error in readn: ${e.toString()}");
+      }
+      rethrow;
+    }
   }
 }
 
@@ -963,4 +1471,13 @@ class BufferCacheImpl extends BufferCache {
 
   @override
   void releaseBuffer(Uint8List buf) {}
+}
+
+enum EncryptionAlgorithm {
+  CCM(Smb2Constants.AES_CCM_REAL_NONCE_LENGTH),
+  GCM(Smb2Constants.AES_GCM_REAL_NONCE_LENGTH);
+
+  final int nonceLength;
+
+  const EncryptionAlgorithm(this.nonceLength);
 }

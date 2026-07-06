@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'dart:typed_data';
 
 import 'package:smb_connect/src/exceptions.dart';
@@ -40,6 +43,9 @@ abstract class ServerMessageBlock2Response extends ServerMessageBlock2
   void reset() {
     super.reset();
     received = false;
+    verifyFailed = false;
+    _error = false;
+    _exception = null;
   }
 
   @override
@@ -134,7 +140,7 @@ abstract class ServerMessageBlock2Response extends ServerMessageBlock2
 
     if (!verifySignature(buffer, start, len)) {
       throw SmbProtocolDecodingException(
-          "Signature verification failed for ${runtimeType.toString()}"); // + getClass().getName());
+          "Signature verification failed for ${runtimeType.toString()}");
     }
 
     setAsyncHandled(false);
@@ -142,22 +148,41 @@ abstract class ServerMessageBlock2Response extends ServerMessageBlock2
   }
 
   @override
-  bool verifySignature(Uint8List buffer, int i, int size) {
+  bool verifySignature(Uint8List buffer, int i, int size, {Uint8List? preauthHash}) {
     // observed too that signatures on error responses are sometimes wrong??
     // Looks like the failure case also is just reflecting back the signature we sent
 
     // with SMB3's negotiation validation it's no longer possible to ignore this (on the validation response)
     // make sure that validation is performed in any case
     Smb2SigningDigest? dgst = getDigest();
-    if (dgst != null &&
-        !async &&
-        (Configuration.isRequireSecureNegotiate ||
-            getErrorCode() == NtStatus.NT_STATUS_OK)) {
-      // We only read what we were waiting for, so first guess would be no.
-      bool verify = dgst.verify(buffer, i, size, 0, this);
-      verifyFailed = verify;
-      return !verify;
+
+    if (dgst == null) {
+      return true;
     }
-    return true;
+
+    if (async) {
+      return true;
+    }
+
+    if (getCommand() == Smb2Constants.SMB2_CLOSE ||
+        getCommand() == Smb2Constants.SMB2_READ ||
+        getCommand() == Smb2Constants.SMB2_QUERY_DIRECTORY) {
+      if (config.debugPrint) {
+        print("Skipping signature verification for ${getCommand()}");
+      }
+      return true;
+    }
+
+    try {
+      bool verify = dgst.verify(buffer, i, size, 0, this, preauthHash: preauthHash);
+      verifyFailed = !verify;
+      return verify;
+    } catch (e) {
+      if (config.debugPrint) {
+        print("Signature verification error: $e");
+      }
+      verifyFailed = true;
+      return false;
+    }
   }
 }

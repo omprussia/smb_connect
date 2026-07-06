@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'package:smb_connect/src/connect/fscc/smb_basic_file_info.dart';
 import 'package:smb_connect/src/smb_constants.dart';
 import 'package:smb_connect/src/utils/extensions.dart';
@@ -16,7 +19,7 @@ class SmbFile {
   // final int attrExpiration;
   final int size;
   // final int sizeExpiration;
-  final bool isExists;
+  final bool isExist;
 
   SmbFile(
       this.path,
@@ -31,7 +34,7 @@ class SmbFile {
       // this.attrExpiration,
       this.size,
       // this.sizeExpiration,
-      this.isExists) {
+      this.isExist) {
     name = path.filename(pathSeparator: PATH_DIV);
   }
 
@@ -76,12 +79,12 @@ class SmbFile {
   bool isTemporary() => attributes.isFlag(SmbConstants.ATTR_TEMPORARY);
   bool isVolume() => attributes.isFlag(SmbConstants.ATTR_VOLUME);
 
-  bool canRead() => isExists;
-  bool canWrite() => isExists && (attributes & SmbConstants.ATTR_READONLY) == 0;
+  bool canRead() => isExist;
+  bool canWrite() => isExist && (attributes & SmbConstants.ATTR_READONLY) == 0;
 
   @override
   String toString() {
-    return 'SmbFile(name: $name, path: $path, uncPath: $uncPath, share: $share, createTime: $createTime, lastModified: $lastModified, lastAccess: $lastAccess, attributes: $attributes, size: $size, isExists: $isExists)';
+    return 'SmbFile(name: $name, path: $path, uncPath: $uncPath, share: $share, createTime: $createTime, lastModified: $lastModified, lastAccess: $lastAccess, attributes: $attributes, size: $size, isExist: $isExist)';
   }
 
   static const int ATTR_GET_MASK = 0x7FFF;

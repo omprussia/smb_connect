@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Open Mobile Platform LLC <community@omp.ru>
+// SPDX-License-Identifier: Apache-2.0
+
 import 'package:smb_connect/src/connect/impl/smb1/smb1_session.dart';
 import 'package:smb_connect/src/connect/smb_transport.dart';
 import 'package:smb_connect/src/connect/smb_tree.dart';
@@ -9,6 +12,7 @@ import 'package:smb_connect/src/connect/impl/smb1/com/smb_com_tree_disconnect.da
 import 'package:smb_connect/src/connect/common/smb_negotiation_response.dart';
 
 class Smb1Tree extends SmbTree {
+  // ignore: unused_field
   final Smb1Session _session;
 
   Smb1Tree(SmbTransport transport, this._session, String share, String? service)
@@ -28,7 +32,6 @@ class Smb1Tree extends SmbTree {
     var response = SmbComTreeConnectAndXResponse(config, null);
     var request = SmbComTreeConnectAndX(config.credentials, config,
         (nego as SmbComNegotiateResponse).getServerData(), unc, svc, null);
-    await _session.setup(andx: request, andxResponse: response);
 
     session.prepareRequest(request);
 
@@ -44,7 +47,7 @@ class Smb1Tree extends SmbTree {
     var disconnectReq = SmbComTreeDisconnect(config);
     var disconnectResp = SmbComBlankResponse(config);
     prepare(disconnectReq);
+
     await transport.sendrecv(disconnectReq, response: disconnectResp);
-    await session.close();
   }
 }
